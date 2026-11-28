@@ -1,3 +1,4 @@
+
 """
 campusos/seed.py – populate a demo database with mock data.
 
@@ -194,6 +195,7 @@ def main() -> None:
     _seed(conn)
     conn.close()
     print("Done.")
+
 
 
 if __name__ == "__main__":
