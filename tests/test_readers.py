@@ -104,18 +104,36 @@ def test_csv_backwards_timestamps():
 
 
 def test_parse_date_strict():
-    """parse_date_strict raises for impossible dates; valid dates succeed."""
+    """parse_date_strict raises for impossible/ambiguous/relative dates; valid dates succeed."""
     with pytest.raises(ValueError):
         parse_date_strict("2026-02-30")
 
     with pytest.raises(ValueError):
         parse_date_strict("2026-11-31")
 
-    valid = parse_date_strict("2026-02-28")
-    assert valid == datetime.date(2026, 2, 28)
+    # Ambiguous numeric slash date (both parts <= 12) must raise
+    with pytest.raises(ValueError):
+        parse_date_strict("05/06/2027")
 
-    iso_valid = parse_date_strict("2026-10-15")
-    assert iso_valid == datetime.date(2026, 10, 15)
+    # Relative dates must raise
+    for rel in ("tomorrow", "next Friday", "in 2 weeks", "today"):
+        with pytest.raises(ValueError):
+            parse_date_strict(rel)
+
+    assert parse_date_strict("2026-02-28") == datetime.date(2026, 2, 28)
+    assert parse_date_strict("2026-10-15") == datetime.date(2026, 10, 15)
+
+    # Unambiguous numeric slash dates (one part > 12)
+    assert parse_date_strict("15/01/2027") == datetime.date(2027, 1, 15)
+    assert parse_date_strict("01/15/2027") == datetime.date(2027, 1, 15)
+
+    # Month-name and ordinal forms
+    assert parse_date_strict("15 January 2027") == datetime.date(2027, 1, 15)
+    assert parse_date_strict("January 15, 2027") == datetime.date(2027, 1, 15)
+    assert parse_date_strict("Jan 15 2027") == datetime.date(2027, 1, 15)
+    assert parse_date_strict("15 Jan 2027") == datetime.date(2027, 1, 15)
+    assert parse_date_strict("15th January 2027") == datetime.date(2027, 1, 15)
+    assert parse_date_strict("January 15th, 2027") == datetime.date(2027, 1, 15)
 
 
 def test_read_any_fuzz():

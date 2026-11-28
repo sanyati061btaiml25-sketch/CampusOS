@@ -73,31 +73,76 @@ def decode_bytes(data: bytes) -> tuple[str, list[Finding]]:
 # Strict date parser
 # ---------------------------------------------------------------------------
 
+_MONTH_MAP = {
+    "january": 1, "jan": 1,
+    "february": 2, "feb": 2,
+    "march": 3, "mar": 3,
+    "april": 4, "apr": 4,
+    "may": 5,
+    "june": 6, "jun": 6,
+    "july": 7, "jul": 7,
+    "august": 8, "aug": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10,
+    "november": 11, "nov": 11,
+    "december": 12, "dec": 12,
+}
+
 _DATE_PATTERNS = [
     # YYYY-MM-DD
     (re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$"), lambda y, m, d: (int(y), int(m), int(d))),
     # YYYY/MM/DD
     (re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$"), lambda y, m, d: (int(y), int(m), int(d))),
-    # MM/DD/YYYY
-    (re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$"), lambda m, d, y: (int(y), int(m), int(d))),
     # DD-MM-YYYY
     (re.compile(r"^(\d{1,2})-(\d{1,2})-(\d{4})$"), lambda d, m, y: (int(y), int(m), int(d))),
 ]
 
+_SLASH_NUMERIC_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
+_DMY_MONTH_RE = re.compile(r"^(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})$")
+_MDY_MONTH_RE = re.compile(r"^([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$")
+
 
 def parse_date_strict(s: str) -> datetime.date:
     """
-    Parse a date string strictly. Accepts ISO YYYY-MM-DD and common variants.
+    Parse a date string strictly. Accepts ISO YYYY-MM-DD, unambiguous numeric
+    a/b/yyyy (only when one part > 12), and month-name forms with optional
+    ordinals (e.g. '15 January 2027', 'January 15, 2027', '15th Jan 2027').
 
-    Raises ValueError for impossible dates (e.g. 2026-02-30 or 2026-11-31).
+    Raises ValueError for impossible, ambiguous, or relative dates.
     """
     s = s.strip()
     for pat, mapper in _DATE_PATTERNS:
         m = pat.match(s)
         if m:
             y, month, day = mapper(*m.groups())
-            # datetime.date constructor performs strict calendar validation
             return datetime.date(y, month, day)
+
+    m_slash = _SLASH_NUMERIC_RE.match(s)
+    if m_slash:
+        a, b, y = int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3))
+        if a <= 12 and b <= 12:
+            raise ValueError(f"Ambiguous numeric date '{s}': both parts <= 12")
+        if a > 12 and b <= 12:
+            return datetime.date(y, b, a)
+        if b > 12 and a <= 12:
+            return datetime.date(y, a, b)
+        raise ValueError(f"Invalid numeric date '{s}'")
+
+    m_dmy = _DMY_MONTH_RE.match(s)
+    if m_dmy:
+        day = int(m_dmy.group(1))
+        month = _MONTH_MAP.get(m_dmy.group(2).lower())
+        year = int(m_dmy.group(3))
+        if month is not None:
+            return datetime.date(year, month, day)
+
+    m_mdy = _MDY_MONTH_RE.match(s)
+    if m_mdy:
+        month = _MONTH_MAP.get(m_mdy.group(1).lower())
+        day = int(m_mdy.group(2))
+        year = int(m_mdy.group(3))
+        if month is not None:
+            return datetime.date(year, month, day)
 
     raise ValueError(f"Unrecognized date format: '{s}'")
 

@@ -192,6 +192,32 @@ CREATE TABLE IF NOT EXISTS evidence (
 CREATE INDEX IF NOT EXISTS idx_evidence_opp ON evidence (opportunity_id);
 
 -- =============================================================================
+-- LISTING TEXT (sanitised detail text) & EXTRACTIONS (cached extraction results)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS listing_text (
+    opportunity_id INTEGER PRIMARY KEY REFERENCES opportunities(id) ON DELETE CASCADE,
+    content_hash   TEXT NOT NULL,          -- opportunities.content_hash this text belongs to
+    text           TEXT NOT NULL,          -- SANITISED visible text, capped at 20000 chars
+    findings_json  TEXT NOT NULL DEFAULT '[]',   -- sanitiser findings (kind, detail, snippet)
+    fetched_at     DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS extractions (
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    content_hash   TEXT NOT NULL,          -- cache key: same hash -> never extract again
+    method         TEXT NOT NULL CHECK (method IN ('rules','llm','merged')),
+    result_json    TEXT NOT NULL,          -- validated result only
+    valid          INTEGER NOT NULL DEFAULT 1 CHECK (valid IN (0,1)),
+    error          TEXT,
+    tokens_in      INTEGER NOT NULL DEFAULT 0,
+    tokens_out     INTEGER NOT NULL DEFAULT 0,
+    cost_usd       REAL    NOT NULL DEFAULT 0.0,
+    created_at     DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (opportunity_id, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_extractions_opp ON extractions (opportunity_id);
+
+-- =============================================================================
 -- PROFILE and SEARCH INTENT (synthetic in tests; editable and clearable)
 -- =============================================================================
 CREATE TABLE IF NOT EXISTS profile (
@@ -395,7 +421,16 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
     ('daemon_stale_after_s',  '30'),
     ('sandbox_inbox',         ''),        -- set before the first real run
     ('schema_version',        '2'),
-    ('run_requested',         'false');
+    ('run_requested',         'false'),
+    ('max_extractions_per_run',    '40'),
+    ('max_detail_fetches_per_run', '60'),
+    ('llm_provider',               'none'),
+    ('llm_model',                  ''),
+    ('llm_base_url',               ''),
+    ('llm_hosts',                  '[]'),
+    ('llm_price_in_per_mtok',      '0'),
+    ('llm_price_out_per_mtok',     '0'),
+    ('max_input_chars',            '6000');
 
 -- =============================================================================
 -- SEED SOURCES: tested live on Nov 27 (all 200 OK). Final set.

@@ -35,6 +35,21 @@ scheduler tick  (daemon.py – every interval_s seconds)
            │          • changed  → UPDATE + write opportunity_changes row
            │          • unchanged→ UPDATE last_seen_at only
            │
+           ├─ prefilter Filter by keywords, seniority, locations, skip cached    ✅
+           │          • Reads profile search_intent, token match
+           │          • Respects max_extractions_per_run cap
+           │
+           ├─ detail  Detail text fetching via Gateway                          ✅
+           │          • Greenhouse detail endpoint or list payload
+           │          • Runs sanitize_html, flags hidden_content
+           │          • Stores sanitised text in listing_text
+           │
+           ├─ extract Rules-first + optional tool-less LLM extractor            ✅
+           │          • RulesExtractor (regex + skills vocab) runs first
+           │          • LLMExtractor called only if rules leave unknowns (requires settings.llm_model; no hard-coded default)
+           │          • Schema validation with verbatim evidence requirement
+           │          • Caches results in extractions by (opp_id, content_hash)
+           │
            ├─ match   [stub – in progress]                                       🔧
            │          Planned: rules-first eligibility × profile, 0–1 score,
            │          notify / queue / skip decision per (opportunity, profile)
@@ -44,7 +59,6 @@ scheduler tick  (daemon.py – every interval_s seconds)
 ```
 
 Planned stages not yet in the pipeline:
-- **extract** — LLM-assisted field extraction for ambiguous listings
 - **verify** — apply-link domain check, corroboration
 - **actions** — digest file + .ics calendar invite generation
 - **review** — route flagged items to `review_queue`
@@ -73,7 +87,7 @@ runs.state:   running → done
                       → stopped   (kill_switch, kill_file, budget cap)
                       → failed    (unhandled exception)
 
-runs.stage:   plan → fetch → parse → upsert → match → done
+runs.stage:   plan → fetch → parse → upsert → prefilter → detail → extract → match → done
 ```
 
 ---

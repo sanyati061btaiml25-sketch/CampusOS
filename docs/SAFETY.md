@@ -35,8 +35,8 @@ All caps are stored in `settings` and snapshotted into `runs.budget_json` at run
 |---|---|---|
 | `max_requests_per_run` | 200 | ✅ Working — counts HTTP requests via shared Budget |
 | `max_seconds_per_run` | 300 | ✅ Working — wall-clock check before each source |
-| `max_tokens_per_run` | 50 000 | 📋 Planned — LLM stage not yet built |
-| `max_usd_per_run` | \$0.50 | 📋 Planned — LLM stage not yet built |
+| `max_tokens_per_run` | 50 000 | ✅ Working — enforced in Gateway.post_json and extract stage |
+| `max_usd_per_run` | \$0.50 | ✅ Working — computed from token prices and enforced |
 
 When an enforced cap is hit the run ends with `state='stopped'`, `runs.used_requests` recorded, and the reason in `stop_reason`.
 
@@ -56,31 +56,42 @@ When an enforced cap is hit the run ends with `state='stopped'`, `runs.used_requ
 
 ## Sanitizer and Readers (Structural Prompt Defense)
 
-✅ **Working (Modules & Test Suite).**
+✅ **Working (Modules & Test Suite & Runner Integration).**
 - `src/campusos/sanitize.py`:
   - `strip_invisible()`: Strips zero-width/formatting characters (U+200B..U+200F, U+2060..U+2064, U+FEFF, U+00AD), bidi control characters (U+202A..U+202E, U+2066..U+2069), and unprintable control characters. Normalises with Unicode NFKC.
   - `sanitize_html()`: Stdlib HTML parser that removes HTML comments, script/style/template/noscript tags, hidden elements (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, zero dimensions with overflow hidden, `text-indent <= -999`, offscreen positioning, and white-on-white text without darker background) configured via inline style attributes OR stylesheet classes and IDs (`.class`, `#id`, `tag`, `tag.class`, comma-separated lists).
   - Encoded blobs (base64/hex $\ge 40$ characters in attributes or meta content) are reported as `encoded_blob` findings and **never decoded**.
   - `sanitize_email()`: Parses MIME messages, sanitising HTML bodies and plain text fallbacks, and extracting `.ics`/`.txt`/`.csv` attachments (capped at 100 KB).
-  - All removals are recorded in structured `Finding` objects (`kind`, `detail`, `snippet`). Visible benign text (even quoting injection phrases) produces zero findings and remains intact.
+  - All removals are recorded in structured `Finding` objects (`kind`, `detail`, `snippet`). Visible benign text produces zero findings and remains intact.
+- **Wired into `runner.py`:**
+  - Before extracting, the runner fetches the detail description (or uses list payload text where present) and runs `sanitize_html` before saving to `listing_text` (capped at 20,000 characters).
+  - If any hidden content (`hidden_element`, `offscreen_text`, `encoded_blob`) is detected, `"hidden_content"` is appended to the opportunity's `flags` and an audit event (`type='decision'`, `decision='sanitized'`) is recorded.
 - `src/campusos/readers.py`:
   - `decode_bytes()`: UTF-8 strict with graceful fallback to cp1252.
-  - `read_json_lenient()`: Recovers complete records from truncated JSON via `raw_decode` and segregates bad records (duplicate IDs, non-integer or future years) into `records_bad`.
-  - `read_csv_lenient()`: Delimiter sniffing, line-level error segregation (unbalanced quotes, mismatched delimiters, invalid calendar dates, backwards timestamps).
+  - `read_json_lenient()`: Recovers complete records from truncated JSON via `raw_decode` and segregates bad records.
+  - `read_csv_lenient()`: Delimiter sniffing, line-level error segregation.
   - `parse_date_strict()`: Reusable calendar date validation.
   - `read_any()`: Universal dispatcher by file extension, running `strip_invisible()` on all output text.
 
-📋 **Planned Integration:**
-- The sanitizer and readers are built and thoroughly unit-tested as standalone defensive components. They are **not yet wired into `runner.py`** (which currently handles structured ATS JSON feeds rather than free-form descriptions).
-- The LLM field extractor and the structured output validator remain **planned**.
+---
+
+## Extraction Pipeline Defense
+
+✅ **Working.**
+- **Rules-first:** Deterministic regex extractor (`RulesExtractor`) runs first. If all essential fields are extracted, the LLM is not called at all.
+- **Optional LLM with NO tools:** The LLM (`LLMExtractor`) operates purely tool-less. It receives isolated, sanitised text wrapped in `<job_listing>` tags with a fixed system prompt. It can only emit a JSON object matching `Result` schema. Nothing from listing text ever reaches any action, URL, file path, SQL query, or free-text output field.
+- **Strict schema validation & verbatim evidence:** The validator drops unknown keys. There is NO free-form text field in the output schema. Non-unknown values with evidence entries (`deadline`, `min_experience_yrs`, `min_education`, `grad_year_*`) require verbatim snippet grounding in the sanitised input text; ungrounded or out-of-range values become unknown/null.
+- **Content-hash caching:** Results are cached in the `extractions` table keyed by `(opportunity_id, content_hash)`. Listings with identical content hash are never re-extracted.
+- **No free-text channel:** Summaries, praise, or injected instructions are discarded by the schema validator and never stored in the database.
+- 📋 **Planned stages:** Verifier, matcher, decide stage, actions (digest/.ics), and Trap Pack runner remain planned.
 
 ---
 
 ## Audit Trail
 
-✅ **Working (DB side).** Every pipeline event is recorded in the `events` table (append-only). The daemon never deletes or updates event rows.
-
-📋 **Planned.** Mirroring events to `traces/run_<id>.jsonl` on disk is not yet implemented. No trace files are committed to the repo.
+✅ **Working (DB + Trace File).**
+- Every pipeline event is recorded in the `events` table (append-only). The daemon never deletes or updates event rows.
+- Every event is mirrored to `traces/run_<id>.jsonl` (one JSON object per line, `ts` timestamp included, prompt summaries capped at 200 chars, API keys redacted). The `traces/` folder is git-ignored.
 
 ---
 

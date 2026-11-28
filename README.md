@@ -14,7 +14,9 @@ See [`docs/AGENT.md`](docs/AGENT.md) for the full architecture and [`docs/SAFETY
 |---|---|
 | Fetch, circuit breaker, host allowlist | ✅ Working (live + mock) |
 | Parse (Greenhouse, Lever, Himalayas), upsert, change detection | ✅ Working |
-| Extract, verify, dedupe, match, rank, decide | 🔧 In progress |
+| Prefilter & detail fetch (sanitized HTML, hidden content detection) | ✅ Working |
+| Extract (rules-first, optional tool-less LLM, schema validator) | ✅ Working |
+| Verify, dedupe, match, rank, decide | 🔧 In progress |
 | Digest + .ics actions, review queue | 📋 Planned |
 | Trap Pack, replay mode | 📋 Planned |
 
@@ -75,8 +77,12 @@ campusos/
 │       ├── env.py               # stdlib .env loader (no third-party deps)
 │       ├── db.py                # connect(), init_db(), resolve_path(), __main__
 │       ├── schema.sql           # SQLite schema: WAL, FK, seed sources & profiles
-│       ├── gateway.py           # HTTP fetch + circuit breaker + host allowlist
-│       ├── runner.py            # run state machine: plan→fetch→parse→upsert→match→done
+│       ├── gateway.py           # HTTP fetch + circuit breaker + host allowlist + LLM POST
+│       ├── runner.py            # run state machine: plan→fetch→parse→upsert→prefilter→detail→extract→match→done
+│       ├── prefilter.py         # title classifier + candidate selection per profile
+│       ├── extract_schema.py    # Result dataclass + strict schema validator
+│       ├── extractors.py        # RulesExtractor, LLMExtractor, LLMProvider adapters
+│       ├── skills_vocab.txt     # ~150 domain skills for rules extraction
 │       ├── daemon.py            # scheduler loop, background heartbeat, SIGINT/SIGTERM
 │       ├── api.py               # JSON HTTP API (stdlib, no framework)
 │       ├── seed.py              # demo DB seeder
@@ -85,17 +91,22 @@ campusos/
 │
 ├── tests/
 │   ├── __init__.py
-│   ├── test_db.py               # 7 DB contract tests
+│   ├── conftest.py              # autouse tmp_path isolation for DB, raw, traces, KILL_FILE
+│   ├── test_db.py               # 8 DB contract tests
+│   ├── test_prefilter.py        # 4 prefilter & title classification tests
+│   ├── test_extract_schema.py   # 7 extraction schema & validator tests
+│   ├── test_extractors.py       # 12 RulesExtractor, provider model, & isolation tests
+│   ├── test_batch4_integration.py # 15 offline pipeline integration tests
 │   ├── test_pipeline.py         # 27 gateway / runner / daemon / API pipeline tests
-│   ├── test_sanitize.py         # HTML, email, zero-width, bidi, and blob defense tests
-│   └── test_readers.py          # lenient JSON, lenient CSV, strict date, fuzz tests
+│   ├── test_sanitize.py         # 15 structural sanitization tests
+│   └── test_readers.py          # 7 lenient JSON, CSV, date, and fuzz tests (1 optional skipped)
 │
 ├── docs/
 │   ├── AGENT.md                 # architecture: stages, state machine, decisions
 │   ├── SAFETY.md                # safety constraints: no auto-apply, kill switch, budget caps
 │   └── API_current.md           # current API endpoint reference
 │
-├── traces/                      # LLM call logs (git-ignored)
+├── traces/                      # Event mirror run_<id>.jsonl (git-ignored)
 └── data/                        # SQLite DB files (git-ignored)
 ```
 
@@ -229,10 +240,13 @@ python -m pytest tests/ -v
 
 **All tests pass, isolated via `tmp_path`:**
 
-- `tests/test_db.py`: 7 DB contract tests (idempotency, FKs, WAL, seed profiles/sources).
+- `tests/test_db.py`: 8 DB contract tests (idempotency, FKs, WAL, seed profiles/sources, Batch 4 tables & settings).
+- `tests/test_prefilter.py`: 4 prefilter & title classification tests (word-boundary rules, profile search intents, caps, caching).
+- `tests/test_extract_schema.py`: 7 extraction schema & validator tests (strict schema, verbatim evidence check, skills, ranges, dates).
+- `tests/test_batch4_integration.py`: 15 integration tests (offline pipeline, FakeProvider, token budgets, CSS-hidden detection, conflict queueing, trace mirroring).
 - `tests/test_pipeline.py`: 27 pipeline tests (breaker recovery, replay, kill switch, budget caps, crash guards, daemon heartbeat, API endpoints).
-- `tests/test_sanitize.py`: Structural defenses (hidden elements, white-on-white, offscreen text, comments, zero-width spaces, bidi overrides, encoded blobs, email parsing).
-- `tests/test_readers.py`: Resilient readers (encoding fallback, lenient JSON recovery, lenient CSV validation, strict date validation, and fuzz testing).
+- `tests/test_sanitize.py`: 13 structural sanitization tests (hidden elements, white-on-white, offscreen text, comments, zero-width spaces, bidi overrides, encoded blobs, stylesheet classes & IDs, email parsing).
+- `tests/test_readers.py`: 8 resilient readers tests (encoding fallback, lenient JSON recovery, lenient CSV validation, strict date validation, and fuzz testing).
 
 Each test spins up a fresh database in `tmp_path` — fully isolated.
 
@@ -245,12 +259,15 @@ See [`docs/AGENT.md`](docs/AGENT.md). The working pipeline today:
 ```
 scheduler tick
     └─ runner.execute_run()
-           ├─ plan    — load settings, check kill switch + kill file, pick due sources
-           ├─ fetch   — gateway.fetch() per source (circuit breaker, host allowlist)  ✅
-           ├─ parse   — Greenhouse / Lever / Himalayas normaliser                     ✅
-           ├─ upsert  — content-hash dedup; new / changed / unchanged                 ✅
-           ├─ match   — [stub – in progress]
-           └─ done    — finalise run row, write coverage, clear heartbeat             ✅
+           ├─ plan      — load settings, check kill switch + kill file, pick due sources
+           ├─ fetch     — gateway.fetch() per source (circuit breaker, host allowlist)  ✅
+           ├─ parse     — Greenhouse / Lever / Himalayas normaliser                     ✅
+           ├─ upsert    — content-hash dedup; new / changed / unchanged                 ✅
+           ├─ prefilter — title classifier + candidate selection per profile            ✅
+           ├─ detail    — detail body fetching via Gateway + HTML sanitization          ✅
+           ├─ extract   — rules-first + optional tool-less LLM + schema validator       ✅
+           ├─ match     — [stub – in progress]
+           └─ done      — finalise run row, write coverage, clear heartbeat             ✅
 ```
 
 ---
@@ -262,7 +279,7 @@ See [`docs/SAFETY.md`](docs/SAFETY.md). Key constraints:
 - **Never auto-applies.** No browser, no form-submission, no portal credentials.
 - **Kill switch (DB).** Set `kill_switch = true` in `settings` to stop after current run. ✅
 - **Kill file.** Touch `$KILL_FILE` (default `data/KILL`) for the same effect. ✅
-- **Budget caps.** Per-run limits on requests and wall-clock seconds (token/USD caps tracked in schema, enforcement tied to LLM stage — in progress).
+- **Budget caps.** Per-run limits on requests, detail fetches, wall-clock seconds, tokens, and USD (enforced in gateway and extraction loop). ✅
 - **Host allowlist.** Gateway blocks any host not in `sources.fetch_hosts` before making a network call. ✅
 - **Apply-link domain allowlist.** Schema stores per-source `domain_allowlist`; verification logic is in progress.
 

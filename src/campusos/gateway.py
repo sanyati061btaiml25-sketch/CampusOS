@@ -49,18 +49,36 @@ _FETCH_TIMEOUT = 20   # per-request timeout in seconds (overrides source.timeout
 @dataclass
 class Budget:
     max_requests: int   = 200
+    max_detail_fetches: int = 60
     max_seconds:  float = 300.0
+    max_tokens:   int   = 50000
+    max_usd:      float = 0.50
+
     used_requests: int  = 0
+    used_detail_fetches: int = 0
+    used_tokens:   int  = 0
+    used_usd:      float = 0.0
     run_start: float    = field(default_factory=time.monotonic)
 
     def request_ok(self) -> bool:
         return self.used_requests < self.max_requests
 
+    def detail_ok(self) -> bool:
+        return self.used_detail_fetches < self.max_detail_fetches
+
     def time_ok(self) -> bool:
         return (time.monotonic() - self.run_start) < self.max_seconds
 
-    def tick(self) -> None:
+    def token_ok(self) -> bool:
+        return self.used_tokens < self.max_tokens
+
+    def usd_ok(self) -> bool:
+        return self.used_usd < self.max_usd
+
+    def tick(self, kind: str = "request") -> None:
         self.used_requests += 1
+        if kind == "detail":
+            self.used_detail_fetches += 1
 
     @property
     def stop_reason(self) -> str | None:
@@ -68,6 +86,10 @@ class Budget:
             return "budget_requests"
         if not self.time_ok():
             return "budget_time"
+        if not self.token_ok():
+            return "budget_tokens"
+        if not self.usd_ok():
+            return "budget_usd"
         return None
 
 
@@ -84,6 +106,18 @@ class FetchResult:
     item_count: int | None = None
     data: Any = None
     raw_ref: str | None = None     # path written to data/raw/
+    error_detail: str | None = None
+
+
+@dataclass
+class PostResult:
+    status: str           # ok|blocked|kill_switch|budget_exceeded|rate_limited|error
+    http_status: int | None = None
+    duration_ms: int | None = None
+    data: Any = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: float = 0.0
     error_detail: str | None = None
 
 
@@ -219,6 +253,252 @@ class Gateway:
         assert last_result is not None
         self._record_failure(source)
         return last_result
+
+    # ------------------------------------------------------------------
+    # Detail fetch API
+    # ------------------------------------------------------------------
+
+    def fetch_json(
+        self,
+        url: str,
+        source: dict,
+        *,
+        kind: str = "detail",
+        external_id: str | None = None,
+    ) -> FetchResult:
+        """Fetch a specific JSON endpoint (e.g. detail page) under source allowlist rules."""
+        if self._mode != "mock":
+            if _kill_switch_active(self._conn):
+                return FetchResult(status="kill_switch",
+                                   error_detail="kill switch set before detail fetch")
+            if not self._budget.request_ok():
+                return FetchResult(status="budget_exceeded",
+                                   error_detail="budget_requests")
+            if kind == "detail" and not self._budget.detail_ok():
+                return FetchResult(status="budget_exceeded",
+                                   error_detail="budget_detail_fetches")
+            if not self._budget.time_ok():
+                return FetchResult(status="budget_exceeded",
+                                   error_detail="budget_time")
+
+        ext_id = str(external_id) if external_id is not None else url.rstrip("/").split("/")[-1]
+
+        if self._mode == "mock":
+            payload = {
+                "id": ext_id,
+                "content": f"<div class='job-description'>Mock detail description for job {ext_id}. Requires Python and SQL with 2 years experience. Apply by 2026-12-15.</div>",
+                "title": f"Job {ext_id}",
+            }
+            raw = json.dumps(payload, sort_keys=True).encode()
+            return FetchResult(
+                status="ok",
+                http_status=200,
+                duration_ms=1,
+                content_hash=hashlib.sha256(raw).hexdigest(),
+                item_count=1,
+                data=payload,
+            )
+
+        if self._mode == "replay":
+            if self._replay_run is None:
+                return FetchResult(status="error", error_detail="replay mode requires replay_run id")
+            path = self._raw_root / f"run_{self._replay_run}" / "details" / f"{source['name']}_{ext_id}.json"
+            if not path.exists():
+                return FetchResult(status="error", error_detail=f"replay detail file not found: {path}")
+            raw = path.read_bytes()
+            content_hash = hashlib.sha256(raw).hexdigest()
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return FetchResult(status="error", error_detail=f"replay detail JSON parse: {exc}")
+            return FetchResult(
+                status="ok",
+                http_status=200,
+                duration_ms=0,
+                content_hash=content_hash,
+                item_count=1,
+                data=payload,
+                raw_ref=str(path),
+            )
+
+        # Live mode
+        allowed_hosts = json.loads(source["fetch_hosts"]) if isinstance(source["fetch_hosts"], str) else source["fetch_hosts"]
+        parsed_host = urllib.parse.urlparse(url).hostname
+        if parsed_host not in allowed_hosts:
+            return FetchResult(
+                status="blocked",
+                error_detail=f"host '{parsed_host}' not in fetch_hosts {allowed_hosts}",
+            )
+
+        retry_max = int(source.get("retry_max", 2))
+        delay = float(source.get("robots_delay_s", 0.5))
+        timeout = min(int(source.get("timeout_s", 20)), _FETCH_TIMEOUT)
+
+        last_result: FetchResult | None = None
+        for attempt in range(retry_max + 1):
+            if attempt > 0:
+                time.sleep(delay)
+            if _kill_switch_active(self._conn):
+                return FetchResult(status="kill_switch",
+                                   error_detail="kill switch set during retry")
+
+            self._budget.tick(kind=kind)
+            last_result = self._do_fetch(url, timeout)
+
+            if last_result.status in ("ok", "unchanged"):
+                self._save_raw_detail(source, ext_id, last_result)
+                return last_result
+            if last_result.status in ("blocked", "circuit_open", "kill_switch"):
+                return last_result
+            if last_result.http_status and 400 <= last_result.http_status < 500:
+                break
+
+        assert last_result is not None
+        return last_result
+
+    # ------------------------------------------------------------------
+    # LLM POST API
+    # ------------------------------------------------------------------
+
+    def post_json(
+        self,
+        url: str,
+        payload: dict,
+        headers: dict | None = None,
+    ) -> PostResult:
+        """Execute an outbound JSON POST request under strict gateway controls."""
+        if self._mode != "mock":
+            if _kill_switch_active(self._conn):
+                return PostResult(status="kill_switch", error_detail="kill switch active")
+            if not self._budget.token_ok():
+                return PostResult(status="budget_exceeded", error_detail="budget_tokens")
+            if not self._budget.usd_ok():
+                return PostResult(status="budget_exceeded", error_detail="budget_usd")
+            if not self._budget.time_ok():
+                return PostResult(status="budget_exceeded", error_detail="budget_time")
+
+        parsed_host = urllib.parse.urlparse(url).hostname or ""
+        # 1. Host allowlist check: must be in llm_hosts AND not in any source fetch_hosts
+        row_hosts = self._conn.execute("SELECT value FROM settings WHERE key='llm_hosts'").fetchone()
+        llm_hosts = json.loads(row_hosts[0]) if row_hosts and row_hosts[0] else []
+
+        src_hosts = set()
+        for r in self._conn.execute("SELECT fetch_hosts FROM sources").fetchall():
+            try:
+                hosts = json.loads(r[0]) if isinstance(r[0], str) else r[0]
+                src_hosts.update(hosts)
+            except Exception:
+                pass
+
+        if parsed_host not in llm_hosts or parsed_host in src_hosts:
+            return PostResult(
+                status="blocked",
+                error_detail=f"host '{parsed_host}' not permitted for LLM extraction",
+            )
+
+        if self._mode == "mock":
+            return PostResult(
+                status="ok",
+                http_status=200,
+                duration_ms=1,
+                data={"choices": [{"message": {"content": "{}"}}]},
+                tokens_in=10,
+                tokens_out=10,
+                cost_usd=0.0,
+            )
+
+        req_headers = {"User-Agent": _UA, "Content-Type": "application/json"}
+        if headers:
+            req_headers.update(headers)
+
+        raw_body = json.dumps(payload).encode("utf-8")
+        t0 = time.monotonic()
+        req = urllib.request.Request(url, data=raw_body, headers=req_headers, method="POST")
+
+        data: Any = None
+        http_status = None
+        for attempt in range(2):
+            if _kill_switch_active(self._conn):
+                return PostResult(status="kill_switch", error_detail="kill switch active")
+            try:
+                with urllib.request.urlopen(req, timeout=_FETCH_TIMEOUT) as resp:
+                    duration_ms = int((time.monotonic() - t0) * 1000)
+                    resp_body = resp.read()
+                    data = json.loads(resp_body)
+                    http_status = resp.status
+                    break
+            except urllib.error.HTTPError as exc:
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                if exc.code == 429 or 500 <= exc.code < 600:
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                return PostResult(status="error", http_status=exc.code, duration_ms=duration_ms, error_detail=str(exc))
+            except Exception as exc:
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                return PostResult(status="error", duration_ms=duration_ms, error_detail=str(exc))
+
+        if data is None:
+            return PostResult(status="error", error_detail="empty response")
+
+        tokens_in = 0
+        tokens_out = 0
+        usage = data.get("usage") if isinstance(data, dict) else {}
+        if usage:
+            tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+
+        row_pin = self._conn.execute("SELECT value FROM settings WHERE key='llm_price_in_per_mtok'").fetchone()
+        row_pout = self._conn.execute("SELECT value FROM settings WHERE key='llm_price_out_per_mtok'").fetchone()
+        pin = float(row_pin[0]) if row_pin and row_pin[0] else 0.0
+        pout = float(row_pout[0]) if row_pout and row_pout[0] else 0.0
+        cost_usd = (tokens_in * pin + tokens_out * pout) / 1_000_000.0
+
+        self._budget.used_tokens += (tokens_in + tokens_out)
+        self._budget.used_usd += cost_usd
+
+        # Record event (type='tool_call', tool='llm_extract', prompt snippet <= 200 chars)
+        prompt_snippet = ""
+        if "messages" in payload and payload["messages"]:
+            first_msg = str(payload["messages"][-1].get("content", ""))
+            prompt_snippet = first_msg[:200]
+        elif "prompt" in payload:
+            prompt_snippet = str(payload["prompt"])[:200]
+
+        try:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO events (run_id, type, tool, input_summary, tokens, cost_usd, ts)
+                    VALUES (?, 'tool_call', 'llm_extract', ?, ?, ?, ?)
+                    """,
+                    (self._run_id, prompt_snippet, tokens_in + tokens_out, cost_usd, now_iso()),
+                )
+        except Exception as exc:
+            log.warning("failed to insert llm event: %s", exc)
+
+        return PostResult(
+            status="ok",
+            http_status=http_status,
+            duration_ms=duration_ms,
+            data=data,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost_usd=cost_usd,
+        )
+
+    def _save_raw_detail(self, source: dict, external_id: str, result: FetchResult) -> None:
+        """Write raw detail payload to data/raw/run_<id>/details/<source>_<external_id>.json."""
+        if result.data is None or self._run_id is None:
+            return
+        try:
+            dest = self._raw_root / f"run_{self._run_id}" / "details"
+            dest.mkdir(parents=True, exist_ok=True)
+            path = dest / f"{source['name']}_{external_id}.json"
+            path.write_text(json.dumps(result.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            result.raw_ref = str(path)
+        except OSError as exc:
+            log.warning("could not save raw detail payload: %s", exc)
 
     # ------------------------------------------------------------------
     # Internal helpers

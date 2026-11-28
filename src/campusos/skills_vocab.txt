@@ -1,0 +1,167 @@
+Python
+Java
+C++
+C#
+C
+JavaScript
+TypeScript
+Go
+Rust
+Ruby
+PHP
+Swift
+Kotlin
+Scala
+R
+SQL
+HTML
+CSS
+React
+Next.js
+Vue
+Angular
+Node.js
+Django
+Flask
+FastAPI
+Spring Boot
+ASP.NET
+Express
+GraphQL
+REST
+Docker
+Kubernetes
+AWS
+Azure
+GCP
+Google Cloud
+Linux
+Git
+GitHub
+CI/CD
+Terraform
+Ansible
+Jenkins
+PostgreSQL
+MySQL
+SQLite
+MongoDB
+Redis
+Cassandra
+DynamoDB
+Elasticsearch
+Kafka
+RabbitMQ
+Airflow
+Spark
+Hadoop
+Pandas
+NumPy
+SciPy
+Scikit-Learn
+TensorFlow
+PyTorch
+Keras
+Computer Vision
+NLP
+Natural Language Processing
+Deep Learning
+Machine Learning
+Data Analysis
+Data Modeling
+Data Warehousing
+BigQuery
+Snowflake
+dbt
+Tableau
+Power BI
+Looker
+Metabase
+Excel
+Financial Modeling
+Financial Analysis
+Corporate Finance
+Valuation
+DCF
+LBO
+Accounting
+GAAP
+IFRS
+Auditing
+Risk Management
+Credit Risk
+Market Risk
+Quantitative Analysis
+Quantitative Research
+Algorithmic Trading
+Portfolio Management
+Derivatives
+Fixed Income
+Equities
+Options
+Futures
+Bloomberg
+Capital IQ
+FactSet
+Statistical Analysis
+Hypothesis Testing
+A/B Testing
+Regression Analysis
+Time Series Analysis
+Optimization
+Econometrics
+Stata
+SAS
+MATLAB
+Product Management
+Agile
+Scrum
+Jira
+Confluence
+Figma
+Wireframing
+User Research
+System Design
+Distributed Systems
+Microservices
+Object-Oriented Programming
+Data Structures
+Algorithms
+Unit Testing
+Integration Testing
+TDD
+Cybersecurity
+Penetration Testing
+Network Security
+Cryptography
+DevOps
+MLOps
+ETL
+Business Intelligence
+Consulting
+Strategic Planning
+Project Management
+Operations Management
+Cost Accounting
+Budgeting
+Forecasting
+Financial Reporting
+Taxation
+SAP
+Oracle
+SQL Server
+Linux Administration
+Bash
+Shell Scripting
+PowerShell
+API Design
+gRPC
+WebSockets
+OAuth
+JWT
+Prompt Engineering
+LLMs
+Vector Databases
+FAISS
+ChromaDB
+LangChain

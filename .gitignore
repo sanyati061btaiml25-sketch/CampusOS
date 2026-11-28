@@ -58,3 +58,8 @@ Thumbs.db
 .vscode/
 .idea/
 *.iml
+
+# ── Packaging / Archives ──────────────────────────────────────────────────────
+create_zip.py
+make_zip.py
+*.zip

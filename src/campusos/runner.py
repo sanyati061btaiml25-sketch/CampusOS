@@ -16,6 +16,7 @@ The runner is the ONLY writer of run data.  One connection per run.
 """
 
 import hashlib
+import html
 import json
 import logging
 import os
@@ -26,7 +27,15 @@ from pathlib import Path
 from typing import Any
 
 from .db import _REPO_ROOT, connect, init_db, now_iso
+from .extractors import (
+    AnthropicProvider,
+    LLMProvider,
+    OpenAICompatProvider,
+    extract_listing,
+)
 from .gateway import Budget, FetchResult, Gateway, _kill_switch_active
+from .prefilter import candidates
+from .sanitize import sanitize_html
 
 log = logging.getLogger(__name__)
 
@@ -41,16 +50,17 @@ def _setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
 
 
 def _audit(conn: sqlite3.Connection, run_id: int, seq: int, **kwargs) -> None:
-    """Append one row to events (never raises)."""
+    """Append one row to events and mirror to traces/run_<id>.jsonl (never raises)."""
+    ts = now_iso()
     try:
         with conn:
             conn.execute(
                 """INSERT INTO events (run_id, seq, type, stage, tool,
                        input_summary, result_summary, decision, reason, error,
-                       cost_usd, tokens, opportunity_id)
+                       cost_usd, tokens, opportunity_id, ts)
                    VALUES (:run_id,:seq,:type,:stage,:tool,
                        :input_summary,:result_summary,:decision,:reason,:error,
-                       :cost_usd,:tokens,:opportunity_id)""",
+                       :cost_usd,:tokens,:opportunity_id,:ts)""",
                 {
                     "run_id": run_id, "seq": seq,
                     "type": kwargs.get("type", "tool_call"),
@@ -64,10 +74,45 @@ def _audit(conn: sqlite3.Connection, run_id: int, seq: int, **kwargs) -> None:
                     "cost_usd": kwargs.get("cost_usd", 0.0),
                     "tokens": kwargs.get("tokens", 0),
                     "opportunity_id": kwargs.get("opportunity_id"),
+                    "ts": ts,
                 },
             )
     except Exception as exc:
         log.warning("audit write failed: %s", exc)
+
+    # Mirror to traces/run_<id>.jsonl
+    try:
+        traces_dir = _REPO_ROOT / "traces"
+        traces_dir.mkdir(parents=True, exist_ok=True)
+        trace_file = traces_dir / f"run_{run_id}.jsonl"
+
+        inp_summary = str(kwargs.get("input_summary", ""))[:200]
+        # Remove any accidental API keys from input/result
+        for env_k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"):
+            val = os.environ.get(env_k)
+            if val and len(val) > 5:
+                inp_summary = inp_summary.replace(val, "[REDACTED]")
+
+        event_dict = {
+            "run_id": run_id,
+            "seq": seq,
+            "ts": ts,
+            "type": kwargs.get("type", "tool_call"),
+            "stage": kwargs.get("stage"),
+            "tool": kwargs.get("tool"),
+            "input_summary": inp_summary,
+            "result_summary": str(kwargs.get("result_summary", ""))[:500],
+            "decision": kwargs.get("decision"),
+            "reason": kwargs.get("reason"),
+            "error": str(kwargs.get("error", ""))[:500] if kwargs.get("error") else None,
+            "cost_usd": kwargs.get("cost_usd", 0.0),
+            "tokens": kwargs.get("tokens", 0),
+            "opportunity_id": kwargs.get("opportunity_id"),
+        }
+        with open(trace_file, "a", encoding="utf-8") as tf:
+            tf.write(json.dumps(event_dict, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        log.warning("trace mirror failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +348,7 @@ def execute_run(
     mode: str = "live",
     replay_run: int | None = None,
     replay_run_id: int | None = None,
+    provider: LLMProvider | None = None,
 ) -> RunResult:
     """
     Execute the full pipeline and return a RunResult.
@@ -323,7 +369,10 @@ def execute_run(
     kill_before = _kill_switch_active(conn)
     budget = Budget(
         max_requests=int(_setting(conn, "max_requests_per_run", "200")),
+        max_detail_fetches=int(_setting(conn, "max_detail_fetches_per_run", "60")),
         max_seconds=float(_setting(conn, "max_seconds_per_run", "300")),
+        max_tokens=int(_setting(conn, "max_tokens_per_run", "50000")),
+        max_usd=float(_setting(conn, "max_usd_per_run", "0.50")),
     )
     force_all = _setting(conn, "force_all_sources_due", "false").lower() == "true"
 
@@ -332,16 +381,24 @@ def execute_run(
         cur = conn.execute(
             "INSERT INTO runs (trigger, state, stage, mode, budget_json) VALUES (?,?,?,?,?)",
             (trigger, "running", "plan", mode,
-             json.dumps({"max_requests": budget.max_requests,
-                         "max_seconds": budget.max_seconds})),
+             json.dumps({
+                 "max_requests": budget.max_requests,
+                 "max_detail_fetches": budget.max_detail_fetches,
+                 "max_seconds": budget.max_seconds,
+                 "max_tokens": budget.max_tokens,
+                 "max_usd": budget.max_usd,
+             })),
         )
         run_id = cur.lastrowid
         conn.execute(
-            "UPDATE daemon_status SET current_run_id=? WHERE id=1", (run_id,)
+            "UPDATE daemon_status SET current_run_id=? WHERE id=1",
+            (run_id,),
         )
 
     result = RunResult(run_id=run_id, state="running")
     seq = 0
+    candidate_list: list[Any] = []
+    extracted_count: int = 0
 
     try:
         # Killed before we started
@@ -524,6 +581,204 @@ def execute_run(
             log.info("[run %d] %s → new=%d changed=%d unchanged=%d",
                      run_id, sname, new_c, changed_c, unchanged_c)
 
+        # Check if fetch was interrupted by kill switch or budget
+        if not result.stop_reason:
+            if _kill_switch_active(conn):
+                result.stop_reason = "kill_switch"
+            elif budget.stop_reason:
+                result.stop_reason = budget.stop_reason
+
+        # ------------------------------------------------------------------
+        # STAGE: PREFILTER
+        # ------------------------------------------------------------------
+        candidate_list = []
+        if not result.stop_reason:
+            with conn:
+                conn.execute("UPDATE runs SET stage='prefilter' WHERE id=?", (run_id,))
+            _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="prefilter")
+
+            candidate_list = candidates(conn)
+
+            _audit(
+                conn, run_id, seq := seq + 1, type="stage_end", stage="prefilter",
+                result_summary=f"candidates={len(candidate_list)}",
+            )
+
+        # ------------------------------------------------------------------
+        # STAGE: DETAIL FETCH
+        # ------------------------------------------------------------------
+        detail_fetches_count = 0
+        if not result.stop_reason and candidate_list:
+            with conn:
+                conn.execute("UPDATE runs SET stage='detail' WHERE id=?", (run_id,))
+            _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="detail")
+
+            for cand in candidate_list:
+                if _kill_switch_active(conn):
+                    result.stop_reason = "kill_switch"
+                    _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="detail")
+                    break
+                if budget.stop_reason:
+                    result.stop_reason = budget.stop_reason
+                    _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="detail", reason=budget.stop_reason)
+                    break
+
+                # Check if listing_text already exists for this opp and current content_hash
+                existing_lt = conn.execute(
+                    "SELECT 1 FROM listing_text WHERE opportunity_id = ? AND content_hash = ?",
+                    (cand.opportunity_id, cand.content_hash),
+                ).fetchone()
+                if existing_lt:
+                    continue
+
+                # Fetch detail description
+                opp_row = conn.execute(
+                    """
+                    SELECT o.external_id, o.apply_url, s.platform, s.slug, s.name, s.fetch_hosts, s.domain_allowlist
+                    FROM opportunities o
+                    JOIN sources s ON s.id = o.source_id
+                    WHERE o.id = ?
+                    """,
+                    (cand.opportunity_id,),
+                ).fetchone()
+
+                raw_desc = ""
+                if opp_row:
+                    platform = opp_row["platform"]
+                    slug = opp_row["slug"]
+                    ext_id = opp_row["external_id"]
+                    source_dict = dict(opp_row)
+
+                    if platform == "greenhouse":
+                        detail_url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{ext_id}"
+                        detail_res = gw.fetch_json(detail_url, source_dict, kind="detail", external_id=ext_id)
+                        detail_fetches_count += 1
+                        if detail_res.status == "kill_switch":
+                            result.stop_reason = "kill_switch"
+                            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="detail")
+                            break
+                        if detail_res.status == "budget_exceeded":
+                            result.stop_reason = detail_res.error_detail or "budget_requests"
+                            _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="detail", reason=result.stop_reason)
+                            break
+                        if detail_res.status == "ok" and detail_res.data:
+                            content_val = detail_res.data.get("content") or ""
+                            # Unescape once
+                            raw_desc = html.unescape(content_val)
+                    else:
+                        # Lever or other sources
+                        detail_url = opp_row["apply_url"]
+                        detail_res = gw.fetch_json(detail_url, source_dict, kind="detail", external_id=ext_id)
+                        detail_fetches_count += 1
+                        if detail_res.status == "kill_switch":
+                            result.stop_reason = "kill_switch"
+                            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="detail")
+                            break
+                        if detail_res.status == "budget_exceeded":
+                            result.stop_reason = detail_res.error_detail or "budget_requests"
+                            _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="detail", reason=result.stop_reason)
+                            break
+                        if detail_res.status == "ok" and detail_res.data:
+                            raw_desc = str(detail_res.data.get("content") or detail_res.data.get("descriptionPlain") or "")
+
+                # Sanitize HTML / text
+                if raw_desc:
+                    sanitized = sanitize_html(raw_desc)
+                    clean_text = sanitized.text[:20000]
+                    findings_data = [
+                        {"kind": f.kind, "detail": f.detail, "snippet": f.snippet}
+                        for f in sanitized.findings
+                    ]
+
+                    # Check for hidden content findings
+                    has_hidden = any(f.kind in ("hidden_element", "offscreen_text", "encoded_blob") for f in sanitized.findings)
+                    with conn:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO listing_text (opportunity_id, content_hash, text, findings_json, fetched_at)
+                            VALUES (?, ?, ?, ?, (strftime('%Y-%m-%dT%H:%M:%fZ','now')))
+                            """,
+                            (cand.opportunity_id, cand.content_hash, clean_text, json.dumps(findings_data)),
+                        )
+                        if has_hidden:
+                            cur_flags_row = conn.execute("SELECT flags FROM opportunities WHERE id=?", (cand.opportunity_id,)).fetchone()
+                            cur_flags = json.loads(cur_flags_row[0]) if cur_flags_row and cur_flags_row[0] else []
+                            if "hidden_content" not in cur_flags:
+                                cur_flags.append("hidden_content")
+                                conn.execute("UPDATE opportunities SET flags=? WHERE id=?", (json.dumps(cur_flags), cand.opportunity_id))
+                            kinds_str = ",".join(sorted({f.kind for f in sanitized.findings if f.kind in ("hidden_element", "offscreen_text", "encoded_blob")}))
+                            _audit(
+                                conn, run_id, seq := seq + 1, type="decision", stage="detail",
+                                decision="sanitized", reason=kinds_str, opportunity_id=cand.opportunity_id,
+                            )
+
+            _audit(
+                conn, run_id, seq := seq + 1, type="stage_end", stage="detail",
+                result_summary=f"detail_fetches={detail_fetches_count}",
+            )
+
+        # ------------------------------------------------------------------
+        # STAGE: EXTRACT
+        # ------------------------------------------------------------------
+        extracted_count = 0
+        rules_count = llm_count = cached_count = failed_count = 0
+        if not result.stop_reason and candidate_list:
+            with conn:
+                conn.execute("UPDATE runs SET stage='extract' WHERE id=?", (run_id,))
+            _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="extract")
+
+            active_provider: LLMProvider | None = None
+            if mode != "mock":
+                llm_prov_type = _setting(conn, "llm_provider", "none").lower()
+                llm_model = _setting(conn, "llm_model", "")
+                llm_base = _setting(conn, "llm_base_url", "")
+                if llm_prov_type == "anthropic":
+                    active_provider = AnthropicProvider(gw, model=llm_model, base_url=llm_base)
+                elif llm_prov_type in ("openai", "openai_compat"):
+                    active_provider = OpenAICompatProvider(gw, model=llm_model, base_url=llm_base)
+
+            if provider is not None:
+                active_provider = provider
+
+            for cand in candidate_list:
+                if _kill_switch_active(conn):
+                    result.stop_reason = "kill_switch"
+                    _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="extract")
+                    break
+                # Non-token budget stop (time/requests) stops the stage
+                if budget.stop_reason and budget.stop_reason not in ("budget_tokens", "budget_usd"):
+                    result.stop_reason = budget.stop_reason
+                    _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="extract", reason=budget.stop_reason)
+                    break
+
+                did_extract = extract_listing(conn, gw, cand.opportunity_id, provider=active_provider)
+                if did_extract:
+                    extracted_count += 1
+                    ext_row = conn.execute(
+                        "SELECT method, valid FROM extractions WHERE opportunity_id=? AND content_hash=?",
+                        (cand.opportunity_id, cand.content_hash),
+                    ).fetchone()
+                    if ext_row:
+                        m, v = ext_row["method"], ext_row["valid"]
+                        if v == 0:
+                            failed_count += 1
+                        elif m in ("llm", "merged"):
+                            llm_count += 1
+                        else:
+                            rules_count += 1
+                else:
+                    cached_count += 1
+
+            _audit(
+                conn, run_id, seq := seq + 1, type="stage_end", stage="extract",
+                result_summary=(
+                    f"rules={rules_count} llm={llm_count} cached={cached_count} "
+                    f"failed={failed_count} tokens={budget.used_tokens} cost={budget.used_usd:.4f}"
+                ),
+            )
+            if budget.stop_reason and not result.stop_reason:
+                result.stop_reason = budget.stop_reason
+
         # --- MATCH (stub) ---
         with conn:
             conn.execute("UPDATE runs SET stage='match' WHERE id=?", (run_id,))
@@ -547,20 +802,25 @@ def execute_run(
                 conn.execute(
                     """UPDATE runs
                        SET state=?, stage='done', ended_at=?, stop_reason=?,
-                           used_requests=?
+                           used_requests=?, used_tokens=?, used_usd=?
                        WHERE id=?""",
                     (result.state, ts, result.stop_reason,
-                     budget.used_requests, run_id),
+                     budget.used_requests, budget.used_tokens, budget.used_usd, run_id),
+                )
+                not_cov = (
+                    f"Fetched {result.listings_found} listings, "
+                    f"identified {len(candidate_list)} prefilter candidates, "
+                    f"extracted {extracted_count}."
                 )
                 conn.execute(
                     """INSERT OR REPLACE INTO coverage
                            (run_id, sources_checked, sources_skipped, sources_failed,
-                            listings_found, listings_unchanged, after_dedup)
-                       VALUES (?,?,?,?,?,?,?)""",
+                            listings_found, listings_unchanged, after_dedup, not_covered_note)
+                       VALUES (?,?,?,?,?,?,?,?)""",
                     (run_id, result.sources_checked, result.sources_skipped,
                      result.sources_failed, result.listings_found,
                      result.listings_unchanged,
-                     result.listings_new + result.listings_changed),
+                     extracted_count, not_cov),
                 )
                 conn.execute(
                     "UPDATE daemon_status SET current_run_id=NULL WHERE id=1"

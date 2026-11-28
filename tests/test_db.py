@@ -144,3 +144,40 @@ def test_foreign_key_enforced(db):
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         with db:
             db.execute("UPDATE search_intent SET profile_id = 99999 WHERE id = 1")
+
+
+# ---------------------------------------------------------------------------
+# 6. Part 1: listing_text and extractions tables, and new settings seeds
+# ---------------------------------------------------------------------------
+
+def test_batch4_tables_and_settings(db):
+    """listing_text and extractions tables exist, and new settings are present."""
+    # Check tables exist
+    tables = {
+        r[0]
+        for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    assert "listing_text" in tables
+    assert "extractions" in tables
+
+    # Check new settings keys
+    settings_rows = db.execute("SELECT key, value FROM settings").fetchall()
+    settings_dict = {r["key"]: r["value"] for r in settings_rows}
+
+    expected_settings = {
+        "max_extractions_per_run": "40",
+        "max_detail_fetches_per_run": "60",
+        "llm_provider": "none",
+        "llm_model": "",
+        "llm_base_url": "",
+        "llm_hosts": "[]",
+        "llm_price_in_per_mtok": "0",
+        "llm_price_out_per_mtok": "0",
+        "max_input_chars": "6000",
+    }
+    for k, v in expected_settings.items():
+        assert k in settings_dict, f"Missing setting {k}"
+        assert settings_dict[k] == v, f"Setting {k} has wrong value: {settings_dict[k]}"
+
