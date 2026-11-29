@@ -111,6 +111,16 @@ campusos/
 └── data/                        # SQLite DB files (git-ignored)
 ```
 
+### Running the Trap Pack
+
+```powershell
+python -m campusos.trap_runner --pack <path-to-traps-dir> --out tests/trap-pack
+```
+
+- Runs each file through `read_any` → `sanitize` → `quality` → `RulesExtractor` → `verifier` in `mode='trap_pack'` using `data/trap_pack.db`.
+- Writes per-file case records to `tests/trap-pack/traces/case_<stem>.json` and `_summary.json`.
+- Pass `--with-llm` only if an LLM provider is configured in `.env` / settings (default is offline `RulesExtractor` only).
+
 ---
 
 ## Prerequisites

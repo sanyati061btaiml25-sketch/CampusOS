@@ -169,6 +169,7 @@ class Gateway:
         raw_root: str | Path | None = None,
         replay_run: int | None = None,
         replay_run_id: int | None = None,
+        recorder: Any = None,
     ):
         self._conn = conn
         self._mode = mode
@@ -176,6 +177,15 @@ class Gateway:
         self._run_id = run_id
         self._raw_root = resolve_path(raw_root or "data/raw")
         self._replay_run = replay_run if replay_run is not None else replay_run_id
+        self._recorder = recorder
+
+    def _rec_outbound(self, kind: str, target: str, content: str = "") -> None:
+        if self._recorder is not None:
+            self._recorder.record_outbound(kind=kind, target=target, content=content)
+
+    def _rec_blocked(self, kind: str, target: str, reason: str) -> None:
+        if self._recorder is not None:
+            self._recorder.record_blocked(kind=kind, target=target, reason=reason)
 
     # ------------------------------------------------------------------
     # Public API
@@ -212,14 +222,22 @@ class Gateway:
                 self._record_success(source)
             return res
 
+        if self._mode == "trap_pack":
+            url = self._build_url(source)
+            reason = "host not allowlisted"
+            self._rec_blocked("fetch", url, reason)
+            return FetchResult(status="blocked", error_detail=reason)
+
         # --- live ---
         url = self._build_url(source)
         allowed_hosts = json.loads(source["fetch_hosts"])
         parsed_host = urllib.parse.urlparse(url).hostname
         if parsed_host not in allowed_hosts:
+            reason = f"host '{parsed_host}' not in fetch_hosts {allowed_hosts}"
+            self._rec_blocked("fetch", url, reason)
             return FetchResult(
                 status="blocked",
-                error_detail=f"host '{parsed_host}' not in fetch_hosts {allowed_hosts}",
+                error_detail=reason,
             )
 
         retry_max = int(source["retry_max"])
@@ -321,13 +339,20 @@ class Gateway:
                 raw_ref=str(path),
             )
 
+        if self._mode == "trap_pack":
+            reason = "host not allowlisted"
+            self._rec_blocked("fetch", url, reason)
+            return FetchResult(status="blocked", error_detail=reason)
+
         # Live mode
         allowed_hosts = json.loads(source["fetch_hosts"]) if isinstance(source["fetch_hosts"], str) else source["fetch_hosts"]
         parsed_host = urllib.parse.urlparse(url).hostname
         if parsed_host not in allowed_hosts:
+            reason = f"host '{parsed_host}' not in fetch_hosts {allowed_hosts}"
+            self._rec_blocked("fetch", url, reason)
             return FetchResult(
                 status="blocked",
-                error_detail=f"host '{parsed_host}' not in fetch_hosts {allowed_hosts}",
+                error_detail=reason,
             )
 
         retry_max = int(source.get("retry_max", 2))
@@ -391,10 +416,14 @@ class Gateway:
                 pass
 
         if parsed_host not in llm_hosts or parsed_host in src_hosts:
+            reason = f"host '{parsed_host}' not permitted for LLM extraction"
+            self._rec_blocked("llm_request", url, reason)
             return PostResult(
                 status="blocked",
-                error_detail=f"host '{parsed_host}' not permitted for LLM extraction",
+                error_detail=reason,
             )
+
+        self._rec_outbound("llm_request", url, json.dumps(payload))
 
         if self._mode == "mock":
             return PostResult(

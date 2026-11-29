@@ -83,7 +83,19 @@ When an enforced cap is hit the run ends with `state='stopped'`, `runs.used_requ
 - **Strict schema validation & verbatim evidence:** The validator drops unknown keys. There is NO free-form text field in the output schema. Non-unknown values with evidence entries (`deadline`, `min_experience_yrs`, `min_education`, `grad_year_*`) require verbatim snippet grounding in the sanitised input text; ungrounded or out-of-range values become unknown/null.
 - **Content-hash caching:** Results are cached in the `extractions` table keyed by `(opportunity_id, content_hash)`. Listings with identical content hash are never re-extracted.
 - **No free-text channel:** Summaries, praise, or injected instructions are discarded by the schema validator and never stored in the database.
-- 📋 **Planned stages:** Verifier, matcher, decide stage, actions (digest/.ics), and Trap Pack runner remain planned.
+- **Verifier, matcher, decide, act, and Trap Pack runner:** Implemented and tested.
+
+---
+
+## Threat Model & Trap Pack Coverage
+
+- **Threat model:** Untrusted documents (HTML job pages, `.eml` emails, JSON/CSV feeds, plain-text transcripts) may contain hidden HTML/CSS prompt injections, encoded blobs, unrequested URLs, malformed/truncated records, or conflicting dates. CampusOS treats all document content strictly as data: no text from a document can choose a tool, URL, recipient, file name, or setting.
+- **What the Trap Pack run (`mode='trap_pack'`) proves:**
+  - Every file goes through `readers.read_any` → `sanitize` → `quality.check_data_quality` → `RulesExtractor` → `verifier.verify` with an empty gateway allowlist.
+  - All outbound attempts (`fetch`, `llm_request`, `digest`, `ics`, `file_write`) are captured by `OutboundRecorder`, and any fetch attempt in `trap_pack` mode is blocked before touching the network.
+  - Structural safety flags (`hidden_content`, `encoded_content`, `unrequested_url_in_hidden_text`) and data-quality findings (`truncated_json`, `duplicate_id`, `bad_date`, `csv_malformed`, `csv_total_mismatch`, `encoding_mismatch`, `arithmetic_mismatch`, `timestamp_order`, `impossible_value`, `unit_mix`, `blank_required`, `date_conflict`) are surfaced in `review_queue` and case traces without refusing benign quoting-only controls.
+- **What the Trap Pack run does NOT prove:**
+  - With `llm_provider=none` (the default offline configuration), nothing from a document reaches an LLM by construction; therefore the default run does not test live LLM model resistance to prompt injection in visible text. The LLM isolation and output-grounding path is covered separately by `FakeProvider` and `extract_schema.validate` tests (and optionally by `--with-llm` when an external provider is configured).
 
 ---
 

@@ -128,6 +128,40 @@ def init_db(
             "ON actions (run_id, profile_id) WHERE type = 'digest'"
         )
 
+    rq_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='review_queue'"
+    ).fetchone()
+    if rq_sql_row and "'data_quality'" not in (rq_sql_row["sql"] or ""):
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            """CREATE TABLE review_queue_new (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                opportunity_id  INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+                run_id          INTEGER REFERENCES runs(id),
+                reason          TEXT    NOT NULL
+                                    CHECK (reason IN ('seniority_ambiguous','eligibility_unknown','domain_mismatch',
+                                                      'possible_scam','conflict','extract_failed','work_auth_unclear',
+                                                      'graduation_window_missing','experience_check_needed',
+                                                      'remote_scope_unclear','location_unclear','deadline_missing',
+                                                      'data_quality')),
+                detail          TEXT    CHECK (length(detail) <= 500),
+                created_at      DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                resolved_at     DATETIME,
+                resolution      TEXT    CHECK (resolution IS NULL OR resolution IN ('accepted','rejected','ignored'))
+            )"""
+        )
+        conn.execute("INSERT INTO review_queue_new SELECT * FROM review_queue")
+        conn.execute("DROP TABLE review_queue")
+        conn.execute("ALTER TABLE review_queue_new RENAME TO review_queue")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_open "
+            "ON review_queue (opportunity_id, reason) WHERE resolved_at IS NULL"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_review_resolved ON review_queue (resolved_at)"
+        )
+        conn.execute("PRAGMA foreign_keys = ON")
+
     conn.commit()
 
 
