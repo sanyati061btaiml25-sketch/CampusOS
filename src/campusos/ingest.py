@@ -225,7 +225,10 @@ def ingest_document(
 
         # 3. Deterministic data-quality checks
         q_findings = check_data_quality(doc, raw_bytes=raw_bytes, today=today)
+        if q_findings:
+            flags.add("data_quality")
         for qf in q_findings:
+            flags.add(qf.kind)
             _push_finding(qf.kind, qf.detail, qf.snippet)
 
         _audit(

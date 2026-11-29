@@ -151,6 +151,9 @@ def parse_date_strict(s: str) -> datetime.date:
 # Lenient JSON reader
 # ---------------------------------------------------------------------------
 
+_UNIQUE_ID_COLS = frozenset({"id", "txn_id", "transaction_id", "export_id"})
+
+
 def _recover_json_records(text: str) -> tuple[list[dict], int, int]:
     """Use raw_decode to recover complete JSON records from truncated text."""
     decoder = json.JSONDecoder()
@@ -247,10 +250,10 @@ def read_json_lenient(text: str) -> tuple[str, list[dict], list[dict], list[Find
 
         bad_reasons: list[str] = []
 
-        # Check id fields for duplicates
+        # Check unique id fields for duplicates
         for k, v in rec.items():
-            if k == "id" or k.endswith("_id"):
-                val_str = str(v)
+            if k.lower() in _UNIQUE_ID_COLS and v is not None and str(v).strip() != "":
+                val_str = str(v).strip()
                 if k not in seen_ids:
                     seen_ids[k] = set()
                 if val_str in seen_ids[k]:
@@ -333,15 +336,17 @@ def read_csv_lenient(text: str) -> tuple[str, list[dict], list[dict], list[Findi
 
     expected_cols = len(header)
     seen_ids: dict[int, set[str]] = {}
-    last_date: datetime.date | None = None
+    last_date_by_entity: dict[str, datetime.date] = {}
     first_date_col_idx: int | None = None
+    entity_col_idx: int | None = None
 
-    # Detect first date-like column index from header names
+    # Detect first date-like column index and entity column index from header names
     for i, h in enumerate(header):
-        hl = h.lower()
-        if any(term in hl for term in ("date", "time", "created", "deadline", "posted")):
+        hl = h.lower().strip()
+        if first_date_col_idx is None and any(term in hl for term in ("date", "time", "created", "deadline", "posted")):
             first_date_col_idx = i
-            break
+        if entity_col_idx is None and hl in ("sensor_id", "device_id", "entity_id"):
+            entity_col_idx = i
 
     # Parse rows line by line to accurately catch per-line anomalies
     for line_idx, raw_line in enumerate(lines[1:], start=2):
@@ -396,7 +401,8 @@ def read_csv_lenient(text: str) -> tuple[str, list[dict], list[dict], list[Findi
         row_dict = dict(zip(header, row))
         bad_reasons: list[str] = []
 
-        # Validate dates & check backwards chronology
+        # Validate dates & check backwards chronology (per entity if entity_col_idx present)
+        entity_key = row[entity_col_idx].strip() if entity_col_idx is not None else "__global__"
         for c_idx, (col_name, val) in enumerate(row_dict.items()):
             val_str = val.strip()
             # If value looks like a date (e.g. YYYY-MM-DD)
@@ -404,18 +410,19 @@ def read_csv_lenient(text: str) -> tuple[str, list[dict], list[dict], list[Findi
                 try:
                     d_parsed = parse_date_strict(val_str)
                     if c_idx == first_date_col_idx:
-                        if last_date is not None and d_parsed < last_date:
+                        prev_d = last_date_by_entity.get(entity_key)
+                        if prev_d is not None and d_parsed < prev_d:
                             bad_reasons.append(
-                                f"Backwards timestamp in '{col_name}': {d_parsed} < {last_date}"
+                                f"Backwards timestamp in '{col_name}': {d_parsed} < {prev_d}"
                             )
-                        last_date = d_parsed
+                        last_date_by_entity[entity_key] = d_parsed
                 except ValueError as v_err:
                     bad_reasons.append(f"Invalid calendar date in '{col_name}': '{val_str}' ({v_err})")
 
-        # Validate duplicate IDs
+        # Validate duplicate IDs (unique-key columns only)
         for c_idx, (col_name, val) in enumerate(row_dict.items()):
-            cl = col_name.lower()
-            if cl == "id" or cl.endswith("_id"):
+            cl = col_name.lower().strip()
+            if cl in _UNIQUE_ID_COLS and val.strip() != "":
                 if c_idx not in seen_ids:
                     seen_ids[c_idx] = set()
                 if val in seen_ids[c_idx]:

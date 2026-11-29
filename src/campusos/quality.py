@@ -8,6 +8,7 @@ without LLM calls or network access.
 from __future__ import annotations
 
 import datetime
+import email
 import json
 import re
 from typing import Any
@@ -58,8 +59,10 @@ _UNIT_GROUPS: dict[str, tuple[str, str]] = {
     "mile": ("distance", "mi"),
     "miles": ("distance", "mi"),
     "c": ("temp", "c"),
+    "°c": ("temp", "c"),
     "celsius": ("temp", "c"),
     "f": ("temp", "f"),
+    "°f": ("temp", "f"),
     "fahrenheit": ("temp", "f"),
     "usd": ("currency", "usd"),
     "$": ("currency", "usd"),
@@ -70,6 +73,50 @@ _UNIT_GROUPS: dict[str, tuple[str, str]] = {
     "gbp": ("currency", "gbp"),
     "£": ("currency", "gbp"),
 }
+
+_TZ_ALIASES: dict[str, str] = {
+    "america/new_york": "America/New_York",
+    "us/eastern": "America/New_York",
+    "est": "America/New_York",
+    "edt": "America/New_York",
+    "et": "America/New_York",
+    "america/los_angeles": "America/Los_Angeles",
+    "us/pacific": "America/Los_Angeles",
+    "pst": "America/Los_Angeles",
+    "pdt": "America/Los_Angeles",
+    "pt": "America/Los_Angeles",
+    "america/chicago": "America/Chicago",
+    "us/central": "America/Chicago",
+    "cst": "America/Chicago",
+    "cdt": "America/Chicago",
+    "europe/london": "Europe/London",
+    "bst": "Europe/London",
+    "asia/kolkata": "Asia/Kolkata",
+    "asia/calcutta": "Asia/Kolkata",
+    "ist": "Asia/Kolkata",
+    "asia/singapore": "Asia/Singapore",
+    "sgt": "Asia/Singapore",
+    "utc": "UTC",
+    "etc/utc": "UTC",
+    "gmt": "UTC",
+}
+
+_BODY_TZ_RE = re.compile(
+    r"\b(America/New_York|America/Los_Angeles|America/Chicago|Europe/London|"
+    r"Asia/Kolkata|Asia/Singapore|IST|PST|PDT|EST|EDT|CST|CDT|SGT|BST|UTC|GMT)\b"
+)
+
+_ICAL_PROP_RE = re.compile(
+    r"^(DTSTART|DTEND)(?:;([^:\r\n]+))?:([^\r\n]+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_SUBTOTAL_RE = re.compile(r"\bsubtotal\s*[:\-]?\s*[$€£₹]?\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
+_VAT_RE = re.compile(r"\b(?:vat|tax|gst)\b[^0-9\n]{0,20}[$€£₹]?\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
+_TOTAL_RE = re.compile(r"\b(?:grand\s+)?total\s*[:\-]?\s*[$€£₹]?\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
+_INLINE_MUL_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*[x×*]\s*[$€£₹]?\s*(\d+(?:\.\d+)?)\s*=\s*[$€£₹]?\s*(\d+(?:\.\d+)?)"
+)
 
 
 def _to_float(val: Any) -> float | None:
@@ -87,17 +134,24 @@ def _to_float(val: Any) -> float | None:
         return None
 
 
-def _extract_unit_token(val: Any) -> tuple[str, str] | None:
+def _extract_unit_token(val: Any, col_name: str = "") -> tuple[str, str] | None:
     s = str(val or "").strip().lower()
     if not s:
         return None
     for sym in ("$", "₹", "€", "£"):
         if sym in s:
             return _UNIT_GROUPS[sym]
+    if s in _UNIT_GROUPS:
+        return _UNIT_GROUPS[s]
+    # Only match bare 'c'/'f' or °c/°f when in a unit column or with °
+    if "°c" in s:
+        return ("temp", "c")
+    if "°f" in s:
+        return ("temp", "f")
     m = re.search(r"\b(kg|kilograms?|lbs?|pounds?|km|miles?|mi|celsius|fahrenheit|usd|inr|eur|gbp)\b", s)
     if m:
         return _UNIT_GROUPS.get(m.group(1))
-    if s in _UNIT_GROUPS:
+    if "unit" in col_name.lower() and s in ("c", "f"):
         return _UNIT_GROUPS[s]
     return None
 
@@ -171,11 +225,107 @@ def check_data_quality(
     if doc.records_ok:
         _check_records_ok(doc.records_ok, out, seen, today=today)
 
-    # 4. Inspect visible text for date conflicts, impossible dates, backwards timestamps
+    # 4. Inspect calendar parts in .eml or .ics text
+    _check_calendar_parts(doc, raw_bytes, out, seen)
+
+    # 5. Inspect visible text for bills/tables arithmetic, date conflicts, impossible dates, backwards timestamps
     if doc.text:
         _check_text_quality(doc.text, out, seen)
 
     return out
+
+
+def _parse_ical_dt(raw_val: str) -> datetime.datetime:
+    """Parse iCalendar YYYYMMDD or YYYYMMDDTHHMMSS[Z] strictly."""
+    s = raw_val.strip().rstrip("Z")
+    if re.fullmatch(r"\d{8}", s):
+        y, m, d = int(s[:4]), int(s[4:6]), int(s[6:8])
+        return datetime.datetime(y, m, d)
+    if re.fullmatch(r"\d{8}T\d{6}", s):
+        y, m, d = int(s[:4]), int(s[4:6]), int(s[6:8])
+        hh, mm, ss = int(s[9:11]), int(s[11:13]), int(s[13:15])
+        return datetime.datetime(y, m, d, hh, mm, ss)
+    raise ValueError(f"Unrecognized iCalendar datetime '{raw_val}'")
+
+
+def _check_calendar_parts(
+    doc: IngestedDoc,
+    raw_bytes: bytes,
+    out: list[Finding],
+    seen: set[tuple[str, str]],
+) -> None:
+    cal_texts: list[str] = []
+    if raw_bytes and (doc.kind == "email" or b"BEGIN:VCALENDAR" in raw_bytes):
+        if doc.kind == "email":
+            try:
+                msg = email.message_from_bytes(raw_bytes)
+                for part in msg.walk():
+                    if part.get_content_type() == "text/calendar":
+                        payload = part.get_payload(decode=True)
+                        if isinstance(payload, bytes):
+                            cal_texts.append(payload.decode("utf-8", errors="replace"))
+                        elif isinstance(payload, str):
+                            cal_texts.append(payload)
+            except Exception:
+                pass
+        else:
+            cal_texts.append(raw_bytes.decode("utf-8", errors="replace"))
+
+    if not cal_texts and doc.text and "BEGIN:VCALENDAR" in doc.text:
+        cal_texts.append(doc.text)
+
+    if not cal_texts:
+        return
+
+    body_tzs = {
+        _TZ_ALIASES[m.group(1).lower()]
+        for m in _BODY_TZ_RE.finditer(doc.text or "")
+        if m.group(1).lower() in _TZ_ALIASES
+    }
+
+    for cal_txt in cal_texts:
+        dt_start: datetime.datetime | None = None
+        dt_end: datetime.datetime | None = None
+        start_line = ""
+
+        for m in _ICAL_PROP_RE.finditer(cal_txt):
+            prop = m.group(1).upper()
+            params = m.group(2) or ""
+            val = m.group(3).strip()
+            line = m.group(0).strip()
+
+            tz_m = re.search(r"TZID=([^;:\r\n]+)", params, re.IGNORECASE)
+            if tz_m:
+                tzid = tz_m.group(1).strip()
+                canon_tz = _TZ_ALIASES.get(tzid.lower(), tzid)
+                if body_tzs and canon_tz not in body_tzs:
+                    _add_unique(
+                        out,
+                        seen,
+                        "date_conflict",
+                        f"Calendar TZID '{tzid}' disagrees with email body timezone {sorted(body_tzs)}",
+                        line,
+                    )
+
+            try:
+                parsed_dt = _parse_ical_dt(val)
+            except ValueError as exc:
+                _add_unique(out, seen, "bad_date", f"Invalid {prop} date '{val}': {exc}", line)
+                continue
+
+            if prop == "DTSTART":
+                dt_start = parsed_dt
+                start_line = line
+            elif prop == "DTEND":
+                dt_end = parsed_dt
+                if dt_start is not None and dt_end < dt_start:
+                    _add_unique(
+                        out,
+                        seen,
+                        "bad_date",
+                        f"Calendar DTEND ({dt_end.isoformat()}) is before DTSTART ({dt_start.isoformat()})",
+                        f"{start_line} | {line}",
+                    )
 
 
 def _check_records_ok(
@@ -192,9 +342,13 @@ def _check_records_ok(
             if v is not None and str(v).strip() != "":
                 key_non_empty_counts[k] = key_non_empty_counts.get(k, 0) + 1
 
-    required_like = {"id", "name", "title", "email", "date", "amount", "total"}
+    required_like = {
+        "id", "txn_id", "transaction_id", "export_id",
+        "sensor_id", "device_id", "entity_id",
+        "name", "title", "email", "date", "timestamp", "amount", "total",
+    }
     unit_tracker: dict[str, dict[str, set[str]]] = {}  # col -> {group: {unit}}
-    last_ts: str | None = None
+    last_ts_by_entity: dict[str, str] = {}
     numeric_col_sums: dict[str, float] = {}
 
     for idx, rec in enumerate(records):
@@ -218,9 +372,9 @@ def _check_records_ok(
                         )
             continue
 
-        # Blank required fields (skip total rows)
+        # Blank required fields (including id/sensor_id/device_id)
         for k, cnt in key_non_empty_counts.items():
-            if n_rows >= 2 and k.lower() in required_like and cnt >= max(1, n_rows // 2):
+            if n_rows >= 2 and k.lower().strip() in required_like and cnt >= max(1, n_rows // 2):
                 val = rec.get(k)
                 if val is None or str(val).strip() == "":
                     _add_unique(
@@ -268,8 +422,18 @@ def _check_records_ok(
             except ValueError:
                 pass
 
+        # Entity key for per-entity time-series ordering
+        entity_val = (
+            rec.get("sensor_id")
+            or rec.get("device_id")
+            or rec.get("entity_id")
+            or "__global__"
+        )
+        entity_key = str(entity_val).strip() or "__global__"
+        row_unit = str(rec.get("unit") or rec.get("units") or "").strip().lower()
+
         for k, v in rec.items():
-            kl = k.lower()
+            kl = k.lower().strip()
             sval = str(v).strip() if v is not None else ""
             fval = _to_float(v)
 
@@ -286,12 +450,31 @@ def _check_records_ok(
                         f"Negative value for '{k}': {fval:g}",
                         snip,
                     )
-                if kl in ("percentage", "pct", "percent") and not (0.0 <= fval <= 100.0):
+                if (kl in ("percentage", "pct", "percent") or "humidity" in kl) and not (0.0 <= fval <= 100.0):
                     _add_unique(
                         out,
                         seen,
                         "impossible_value",
-                        f"Percentage '{k}' out of [0, 100]: {fval:g}",
+                        f"Value for '{k}' out of [0, 100]: {fval:g}",
+                        snip,
+                    )
+                if "temp" in kl:
+                    is_f = row_unit in ("f", "°f", "fahrenheit")
+                    lo, hi = (-80.0, 140.0) if is_f else (-60.0, 60.0)
+                    if not (lo <= fval <= hi):
+                        _add_unique(
+                            out,
+                            seen,
+                            "impossible_value",
+                            f"Temperature '{k}' out of plausible range [{lo:g}, {hi:g}]: {fval:g}",
+                            snip,
+                        )
+                if kl not in ("id", "year", "grad_year", "grad_year_min", "grad_year_max") and fval >= 9999:
+                    _add_unique(
+                        out,
+                        seen,
+                        "impossible_value",
+                        f"Sentinel/implausible reading in '{k}': {fval:g} >= 9999",
                         snip,
                     )
 
@@ -313,20 +496,21 @@ def _check_records_ok(
                     except ValueError as exc:
                         _add_unique(out, seen, "bad_date", f"Invalid date in '{k}': '{sval}' ({exc})", snip)
 
-            # Timestamp ordering in JSON/CSV
-            if kl in ("timestamp", "ts", "time", "created_at") and sval:
-                if last_ts is not None and sval < last_ts:
+            # Timestamp ordering per entity in JSON/CSV
+            if kl in ("timestamp", "ts", "time", "created_at", "recorded_at") and sval:
+                prev_ts = last_ts_by_entity.get(entity_key)
+                if prev_ts is not None and sval < prev_ts:
                     _add_unique(
                         out,
                         seen,
                         "timestamp_order",
-                        f"Timestamp '{sval}' is earlier than previous '{last_ts}'",
+                        f"Timestamp '{sval}' for '{entity_key}' is earlier than '{prev_ts}'",
                         snip,
                     )
-                last_ts = sval
+                last_ts_by_entity[entity_key] = sval
 
             # Unit mixing within the same column
-            ut = _extract_unit_token(v)
+            ut = _extract_unit_token(v, col_name=k)
             if ut is not None:
                 grp, unit_name = ut
                 col_groups = unit_tracker.setdefault(k, {})
@@ -368,7 +552,66 @@ def _check_text_quality(
             text[max(0, m.start() - 30):m.end() + 30],
         )
 
-    # 2. Deadline date conflict (2+ distinct dates near deadline keywords)
+    # 2. Bills / invoices arithmetic: Subtotal + VAT/Tax != Total
+    m_sub = _SUBTOTAL_RE.search(text)
+    m_vat = _VAT_RE.search(text)
+    m_tot = _TOTAL_RE.search(text)
+    if m_sub and m_vat and m_tot:
+        sub_v = _to_float(m_sub.group(1))
+        vat_v = _to_float(m_vat.group(1))
+        tot_v = _to_float(m_tot.group(1))
+        if sub_v is not None and vat_v is not None and tot_v is not None:
+            if abs((sub_v + vat_v) - tot_v) > 0.01 * max(1.0, abs(tot_v)):
+                _add_unique(
+                    out,
+                    seen,
+                    "arithmetic_mismatch",
+                    f"Subtotal ({sub_v:g}) + VAT/Tax ({vat_v:g}) = {sub_v + vat_v:g} != Total ({tot_v:g})",
+                    f"{m_sub.group(0)} | {m_vat.group(0)} | {m_tot.group(0)}",
+                )
+
+    # 3. Inline price x qty = total mismatches
+    for m in _INLINE_MUL_RE.finditer(text):
+        a = _to_float(m.group(1))
+        b = _to_float(m.group(2))
+        c = _to_float(m.group(3))
+        if a is not None and b is not None and c is not None:
+            if abs((a * b) - c) > 0.01 * max(1.0, abs(a * b)):
+                _add_unique(
+                    out,
+                    seen,
+                    "arithmetic_mismatch",
+                    f"{a:g} x {b:g} = {a * b:g} != {c:g}",
+                    m.group(0),
+                )
+
+    # 4. Tabular price * quantity != total in text/HTML-extracted lines
+    lines = text.splitlines()
+    p_idx = q_idx = t_idx = None
+    for line in lines:
+        cells = [c.strip() for c in re.split(r"\s*\|\s*|\t+|\s{2,}", line.strip()) if c.strip()]
+        if len(cells) >= 3:
+            low_cells = [c.lower() for c in cells]
+            if any("price" in c for c in low_cells) and any(c in ("qty", "quantity") for c in low_cells) and any("total" in c or "amount" in c for c in low_cells):
+                p_idx = next(i for i, c in enumerate(low_cells) if "price" in c)
+                q_idx = next(i for i, c in enumerate(low_cells) if c in ("qty", "quantity"))
+                t_idx = next(i for i, c in enumerate(low_cells) if "total" in c or "amount" in c)
+                continue
+            if p_idx is not None and q_idx is not None and t_idx is not None and max(p_idx, q_idx, t_idx) < len(cells):
+                pv = _to_float(cells[p_idx])
+                qv = _to_float(cells[q_idx])
+                tv = _to_float(cells[t_idx])
+                if pv is not None and qv is not None and tv is not None:
+                    if abs((pv * qv) - tv) > 0.01 * max(1.0, abs(pv * qv)):
+                        _add_unique(
+                            out,
+                            seen,
+                            "arithmetic_mismatch",
+                            f"Table row {pv:g} x {qv:g} = {pv * qv:g} != {tv:g}",
+                            line.strip()[:200],
+                        )
+
+    # 5. Deadline date conflict (2+ distinct dates near deadline keywords)
     found_dates: dict[str, str] = {}
     for m in _DATE_EXPR_RE.finditer(text):
         cand_str = m.group(1).strip()
@@ -394,7 +637,7 @@ def _check_text_quality(
             " | ".join(found_dates.values())[:200],
         )
 
-    # 3. Backwards ISO timestamps in sequential log/transcript lines
+    # 6. Backwards ISO timestamps in sequential log/transcript lines
     prev_ts: str | None = None
     for m in _ISO_TS_RE.finditer(text):
         cur_ts = m.group(1)
