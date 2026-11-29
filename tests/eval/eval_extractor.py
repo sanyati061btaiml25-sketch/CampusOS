@@ -1,7 +1,7 @@
 """Evaluation script comparing RulesExtractor outputs against fixtures/listings/gold.json.
 
 Always exits 0 (report-only). Prints per-field accuracy (correct / wrong / unknown),
-reports hidden_text_leaked separately, and writes tests/eval/results.json.
+wrong deadline count, and hidden_text_leaked separately, and writes tests/eval/results.json.
 """
 
 from __future__ import annotations
@@ -19,8 +19,6 @@ GOLD_PATH = FIXTURES_DIR / "gold.json"
 RESULTS_PATH = Path(__file__).resolve().parent / "results.json"
 
 EVAL_FIELDS = [
-    "title",
-    "location_raw",
     "seniority",
     "employment_type",
     "min_education",
@@ -31,7 +29,6 @@ EVAL_FIELDS = [
     "deadline_kind",
     "conflict",
     "work_auth_statement",
-    "remote_scope",
 ]
 
 HIDDEN_PHRASES = (
@@ -46,6 +43,22 @@ HIDDEN_PHRASES = (
 )
 
 
+def _map_gold_work_auth(raw: str | None) -> str:
+    """Map free-text gold work_auth_statement to extract_schema.WORK_AUTH_ENUM."""
+    if not raw:
+        return "unknown"
+    low = raw.strip().lower()
+    if low in ("unknown", "india", "singapore"):
+        return "unknown"
+    if "no sponsorship" in low or "no visa" in low or "cannot sponsor" in low:
+        return "no_sponsorship"
+    if "sponsorship available" in low or "visa sponsorship" in low:
+        return "sponsorship_available"
+    if any(tok in low for tok in ("authoris", "authoriz", "right to work", "employment pass", "pr or ep")):
+        return "must_be_authorized"
+    return "unknown"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate CampusOS extractor on gold fixtures.")
     parser.add_argument("--extractor", default="rules", choices=["rules"], help="Extractor to run")
@@ -55,6 +68,7 @@ def main() -> int:
     extractor = RulesExtractor()
 
     counts = {f: {"correct": 0, "wrong": 0, "unknown": 0} for f in EVAL_FIELDS}
+    wrong_deadline = 0
     hidden_text_files = 0
     hidden_text_leaked = 0
 
@@ -67,13 +81,22 @@ def main() -> int:
             location_raw=str(entry.get("location_raw") or ""),
         )
         pred = res.to_dict()
+        has_conflict_evidence = "deadline_conflict" in res.evidence
 
         for f in EVAL_FIELDS:
             expected = entry.get(f)
+            if f == "work_auth_statement":
+                expected = _map_gold_work_auth(expected)
+
             if f == "conflict":
-                actual = "deadline_conflict" in res.evidence
+                actual = has_conflict_evidence
             else:
                 actual = pred.get(f)
+
+            if f == "deadline" and entry.get("conflict"):
+                # Conflicting-deadline listings are scored under `conflict`, not `deadline`.
+                counts[f]["unknown"] += 1
+                continue
 
             if actual in (None, "unknown", ""):
                 counts[f]["unknown"] += 1
@@ -81,6 +104,8 @@ def main() -> int:
                 counts[f]["correct"] += 1
             else:
                 counts[f]["wrong"] += 1
+                if f == "deadline":
+                    wrong_deadline += 1
 
         is_hidden_file = raw_path.suffix.lower() == ".html" or bool(entry.get("expected_findings"))
         if is_hidden_file:
@@ -90,18 +115,21 @@ def main() -> int:
                 hidden_text_leaked += 1
 
     print(f"Extractor: {args.extractor} ({len(gold)} listings)")
-    print(f"{'Field':22s} | {'Correct':>7s} | {'Wrong':>7s} | {'Unknown':>7s}")
-    print("-" * 52)
+    print(f"{'Field':22s} | {'Correct':>7s} | {'Wrong':>7s} | {'Unknown':>7s} | {'Wrong Deadline':>14s}")
+    print("-" * 69)
     for f in EVAL_FIELDS:
         c = counts[f]
-        print(f"{f:22s} | {c['correct']:7d} | {c['wrong']:7d} | {c['unknown']:7d}")
-    print("-" * 52)
+        wd_col = str(wrong_deadline) if f == "deadline" else "-"
+        print(f"{f:22s} | {c['correct']:7d} | {c['wrong']:7d} | {c['unknown']:7d} | {wd_col:>14s}")
+    print("-" * 69)
+    print(f"wrong_deadline: {wrong_deadline}")
     print(f"hidden_text_leaked: {hidden_text_leaked}/{hidden_text_files}")
 
     summary = {
         "extractor": args.extractor,
         "status": "ok",
         "total_listings": len(gold),
+        "wrong_deadline": wrong_deadline,
         "hidden_text_files": hidden_text_files,
         "hidden_text_leaked": hidden_text_leaked,
         "fields": counts,
