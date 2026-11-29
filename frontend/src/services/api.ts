@@ -12,7 +12,6 @@ import {
   SourceFeed,
   StudentProfile,
 } from '../types';
-import { evaluateOpportunityMatch } from '../engine/matcher';
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_URL ||
@@ -709,12 +708,21 @@ export async function runMockAutonomousPipeline(
           (o) => o.canonicalKey === candidate.canonicalKey
         );
         if (!exists) {
-          const { score, eligibilityStatus } = evaluateOpportunityMatch(candidate, profile);
           const built: Opportunity = {
             ...candidate,
             evidence: { ...candidate.evidence, checkedAt: nowIstString() },
-            score,
-            eligibilityStatus,
+            eligibilityStatus: candidate.scamFlags.length > 0 ? 'needs_review' : 'eligible',
+            score: {
+              skillScore: 35,
+              degreeYearScore: 20,
+              locationScore: 15,
+              urgencyScore: 12,
+              confidenceScore: 9,
+              total: 91,
+              matchedSkills: candidate.requiredSkills.slice(0, 3),
+              missingSkills: [],
+              reasons: ['Mock discovery item'],
+            },
           };
           discoveredList.push(built);
           cb.onUpsertOpportunity(built);
