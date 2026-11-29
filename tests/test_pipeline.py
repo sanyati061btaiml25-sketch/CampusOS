@@ -638,7 +638,7 @@ def test_api_post_run_request(db_path, monkeypatch):
             headers={"Content-Type": "application/json"},
         )
         with _urllib_request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
+            assert resp.status == 202
 
         conn = connect(db_path)
         val = conn.execute(

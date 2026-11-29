@@ -29,7 +29,7 @@ See [`docs/AGENT.md`](docs/AGENT.md) for the full architecture and [`docs/SAFETY
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
 - [Running the Agent](#running-the-agent)
-- [Read-Only API](#read-only-api)
+- [API](#api)
 - [Database](#database)
 - [Running the Tests](#running-the-tests)
 - [Architecture](#architecture)
@@ -98,13 +98,14 @@ campusos/
 │   ├── test_extractors.py       # 12 RulesExtractor, provider model, & isolation tests
 │   ├── test_batch4_integration.py # 15 offline pipeline integration tests
 │   ├── test_pipeline.py         # 27 gateway / runner / daemon / API pipeline tests
+│   ├── test_api.py              # 50+ v1 API contract tests
 │   ├── test_sanitize.py         # 15 structural sanitization tests
 │   └── test_readers.py          # 7 lenient JSON, CSV, date, and fuzz tests (1 optional skipped)
 │
 ├── docs/
 │   ├── AGENT.md                 # architecture: stages, state machine, decisions
 │   ├── SAFETY.md                # safety constraints: no auto-apply, kill switch, budget caps
-│   └── API_current.md           # current API endpoint reference
+│   └── API.md                   # v1 API contract (single source of truth)
 │
 ├── traces/                      # Event mirror run_<id>.jsonl (git-ignored)
 └── data/                        # SQLite DB files (git-ignored)
@@ -172,34 +173,51 @@ The daemon:
 
 ---
 
-## Read-Only API
+## API
 
 ```powershell
-campusos-api                   # listens on http://127.0.0.1:8000
+campusos-api                           # listens on http://127.0.0.1:8000
 campusos-api --port 9000 --host 0.0.0.0
+campusos-api --db path/to/other.db     # explicit DB path
 ```
+
+Key read endpoints:
 
 | Endpoint | Returns |
 |---|---|
-| `GET /status` | Daemon heartbeat + last run summary |
-| `GET /runs` | Recent runs (newest first) |
-| `GET /runs/<id>` | Run detail + coverage + audit events |
-| `GET /sources` | All sources with circuit-breaker state |
-| `GET /opportunities` | Paginated listing feed (`?page=1&per=50&status=pending`) |
-| `GET /opportunities/<id>` | Single opportunity + evidence + match rows |
-| `GET /profiles` | Profiles + search intents |
-| `GET /review` | Open review-queue items (`?resolved=true` for resolved) |
-| `GET /settings` | Key-value runtime config |
+| `GET /api/status` | Daemon heartbeat + kill-switch + latest run |
+| `GET /api/runs` | Recent runs, newest first |
+| `GET /api/runs/<id>` | Run detail + coverage + events |
+| `GET /api/sources` | All sources with last-snapshot status |
+| `GET /api/opportunities` | Paginated feed (`?status=pending&limit=50&offset=0`) |
+| `GET /api/opportunities/<id>` | Single opportunity + evidence + matches |
+| `GET /api/events` | Events for the latest run (or `?run_id=N`) |
+| `GET /api/coverage` | Coverage summary |
+| `GET /api/review-queue` | Open items (`?resolved=true` for resolved) |
+| `GET /api/actions` | Outbound actions |
+| `GET /api/profiles` | Profiles + search intents |
+| `GET /api/settings` | Filtered settings (secrets redacted) |
+| `GET /api/trap-pack` | Grader results |
 
-Full field reference: [`docs/API_current.md`](docs/API_current.md).
+Write endpoints:
+
+| Endpoint | Effect |
+|---|---|
+| `POST /api/kill-switch` | Toggle `{"on": true\|false}` → 200 |
+| `POST /api/runs/request` | Queue a run → 202, or 409 if busy / kill-switch on |
+| `POST /api/review/<id>` | Resolve `{"resolution": "accepted\|rejected\|ignored"}` → 200 |
+| `PUT /api/profiles/<id>` | Update profile fields → 200 |
+| `PUT /api/profiles/<id>/search-intent` | Update search intent → 200 |
+| `POST /api/import` | Queue a JSON file for future ingestion → 202 |
+
+Full contract: [`docs/API.md`](docs/API.md).
 
 **Write ownership:**
 
 | Owner | May write |
 |---|---|
 | **Daemon** (`runner.py`) | `runs`, `snapshots`, `opportunities`, `opportunity_changes`, `evidence`, `matches`, `coverage`, `coverage_profile`, `events`, `actions` |
-| **Operator (direct DB)** | `settings.kill_switch`, `review_queue` resolutions, `profile`, `search_intent` |
-| **API** | Nothing — read-only |
+| **API** | `settings.kill_switch`, `settings.run_requested`, `review_queue` resolutions, `profile`, `search_intent`, `KILL_FILE`, `data/imports/` |
 
 ---
 
