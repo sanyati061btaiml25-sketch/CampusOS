@@ -20,7 +20,6 @@ import {
   INITIAL_SOURCES,
   INITIAL_TRAP_PACK_RESULTS,
 } from './data/mockData';
-import { evaluateOpportunityMatch } from './engine/matcher';
 import { importTeammateOpportunitiesJson } from './services/importer';
 import {
   applyOpportunityFilters,
@@ -434,12 +433,9 @@ export const App: React.FC = () => {
       }
     }
     setProfile(updated);
-    setOpportunities((prev) =>
-      prev.map((o) => {
-        const { score, eligibilityStatus } = evaluateOpportunityMatch(o, updated);
-        return { ...o, score, eligibilityStatus };
-      })
-    );
+    if (IS_FASTAPI_MODE) {
+      await loadFastApiData();
+    }
   };
 
   const handleImportJson = (jsonText: string) => {
