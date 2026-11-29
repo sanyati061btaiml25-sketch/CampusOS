@@ -96,7 +96,11 @@ def grade_trap_pack(
 ) -> dict:
     """Grade all manifest entries and write results.json + RESULTS.md."""
     manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    entries = manifest_raw if isinstance(manifest_raw, list) else manifest_raw.get("cases", [])
+    entries = (
+        manifest_raw
+        if isinstance(manifest_raw, list)
+        else (manifest_raw.get("files") or manifest_raw.get("cases", []))
+    )
 
     generated_at = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out_dir.mkdir(parents=True, exist_ok=True)
