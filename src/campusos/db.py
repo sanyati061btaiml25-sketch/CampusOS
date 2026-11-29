@@ -108,6 +108,26 @@ def init_db(
     """
     schema_path = Path(schema) if schema else _DEFAULT_SCHEMA
     conn.executescript(schema_path.read_text(encoding="utf-8"))
+
+    # Idempotent migrations for existing databases
+    cov_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(coverage)").fetchall()
+    }
+    if "after_prefilter" not in cov_cols:
+        conn.execute("ALTER TABLE coverage ADD COLUMN after_prefilter INTEGER NOT NULL DEFAULT 0")
+    if "after_extract" not in cov_cols:
+        conn.execute("ALTER TABLE coverage ADD COLUMN after_extract INTEGER NOT NULL DEFAULT 0")
+
+    idx_cols = [
+        r["name"] for r in conn.execute("PRAGMA index_info('uq_actions_digest')").fetchall()
+    ]
+    if idx_cols and "profile_id" not in idx_cols:
+        conn.execute("DROP INDEX IF EXISTS uq_actions_digest")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_actions_digest "
+            "ON actions (run_id, profile_id) WHERE type = 'digest'"
+        )
+
     conn.commit()
 
 

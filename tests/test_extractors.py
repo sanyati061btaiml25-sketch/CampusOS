@@ -14,6 +14,7 @@ from campusos.extractors import (
     AnthropicProvider,
     OpenAICompatProvider,
     RulesExtractor,
+    compute_group_key,
     normalize_location,
 )
 from campusos.gateway import Gateway
@@ -110,6 +111,16 @@ def test_normalize_location_concrete_city_sets_remote_scope_none():
     assert remote_ok == 0
     assert remote_scope == "none"
     assert regions == []
+
+
+def test_group_key_collapses_cities_not_distinct_roles():
+    assert compute_group_key("Acme", "Senior Analyst") == compute_group_key("Acme", "Senior Analyst - Gurugram")
+    assert compute_group_key("Acme", "Senior Analyst") == compute_group_key("Acme", "Senior Analyst (Remote)")
+    assert compute_group_key("Acme", "Senior Analyst") == compute_group_key("Acme", "Senior Analyst, Bengaluru")
+    assert compute_group_key("Acme", "Senior Analyst - Data Science") != compute_group_key(
+        "Acme", "Senior Analyst - Machine Learning"
+    )
+    assert compute_group_key("Acme", "Software Engineer") != compute_group_key("Acme", "Senior Software Engineer")
 
 
 # ---------------------------------------------------------------------------

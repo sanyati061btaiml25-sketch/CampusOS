@@ -177,6 +177,49 @@ def _slug_norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")
 
 
+_LOC_MODE_EXTRA_TOKENS = frozenset({
+    "gurugram", "gurgaon", "noida", "chennai", "kolkata", "ahmedabad",
+    "remote", "hybrid", "onsite", "on-site", "wfh", "work from home",
+    "worldwide", "global", "anywhere", "virtual",
+    "in", "sg", "gb", "de", "ie", "fr", "nl", "ch", "se", "pl", "es", "ca", "au",
+    "eu", "emea", "apac", "latam", "nyc", "sf", "bay area",
+})
+
+
+def _is_location_or_mode_suffix(suffix: str) -> bool:
+    """Return True if *suffix* consists solely of known cities/countries/work-mode tokens."""
+    parts = [p.strip().lower() for p in re.split(r"[,/&|]+", suffix) if p.strip()]
+    if not parts:
+        return False
+    return all(p in _CITY_COUNTRY_MAP or p in _LOC_MODE_EXTRA_TOKENS for p in parts)
+
+
+def _strip_title_location_suffixes(title: str) -> str:
+    """Strip trailing location/remote suffixes (e.g. ' - Gurugram', ' (Remote)', ', Mumbai')."""
+    t = (title or "").strip()
+    while t:
+        m_paren = re.search(r"\s*\(([^()]+)\)\s*$", t)
+        if m_paren and _is_location_or_mode_suffix(m_paren.group(1)):
+            t = t[:m_paren.start()].strip()
+            continue
+        m_dash = re.search(r"\s*[-–|]\s*([^-–|]+?)\s*$", t)
+        if m_dash and _is_location_or_mode_suffix(m_dash.group(1)):
+            t = t[:m_dash.start()].strip()
+            continue
+        m_comma = re.search(r",\s*([^,]+?)\s*$", t)
+        if m_comma and _is_location_or_mode_suffix(m_comma.group(1)):
+            t = t[:m_comma.start()].strip()
+            continue
+        break
+    return t
+
+
+def compute_group_key(company: str, title: str) -> str:
+    """Build normalized group_key collapsing multi-city/remote copies without merging distinct roles."""
+    clean_title = _strip_title_location_suffixes(title)
+    return f"{_slug_norm(company)}:{_slug_norm(clean_title)}"
+
+
 # ---------------------------------------------------------------------------
 # RulesExtractor
 # ---------------------------------------------------------------------------
@@ -682,7 +725,7 @@ def extract_listing(
 
     # 7. Normalize location and group_key
     norm_locs, countries, remote_ok, remote_scope, remote_regions = normalize_location(location_raw)
-    group_key = f"{_slug_norm(company)}:{_slug_norm(title)}"
+    group_key = compute_group_key(company, title)
 
     # 8. Save updated opportunity
     deadline_ev = final_res.evidence.get("deadline_verbatim") or final_res.evidence.get("deadline")

@@ -636,7 +636,13 @@ def h_coverage(conn: sqlite3.Connection, _m, p):
         return {"items": [], "coverage": None, "per_profile": []}
 
     per_profile = _rows(conn, "SELECT * FROM coverage_profile WHERE run_id=?", (run_id,))
-    return {**cov, "coverage": cov, "per_profile": per_profile}
+    agg = {
+        "after_seniority": sum(r.get("after_seniority") or 0 for r in per_profile),
+        "after_eligibility": sum(r.get("after_eligibility") or 0 for r in per_profile),
+        "notify_count": sum(r.get("notify_count") or 0 for r in per_profile),
+        "review_count": sum(r.get("review_count") or 0 for r in per_profile),
+    }
+    return {**cov, **agg, "coverage": cov, "per_profile": per_profile}
 
 
 @_get(r"^/events$")

@@ -325,7 +325,7 @@ CREATE TABLE IF NOT EXISTS actions (
     sent_at         DATETIME,
     CHECK (type <> 'ics' OR (opportunity_id IS NOT NULL AND profile_id IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_actions_digest ON actions (run_id) WHERE type = 'digest';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_actions_digest ON actions (run_id, profile_id) WHERE type = 'digest';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_actions_ics    ON actions (opportunity_id, profile_id) WHERE type = 'ics';
 
 -- =============================================================================
@@ -371,6 +371,8 @@ CREATE TABLE IF NOT EXISTS coverage (
     listings_found      INTEGER NOT NULL DEFAULT 0,
     listings_unchanged  INTEGER NOT NULL DEFAULT 0,        -- skipped by content hash
     after_dedup         INTEGER NOT NULL DEFAULT 0,
+    after_prefilter     INTEGER NOT NULL DEFAULT 0,
+    after_extract       INTEGER NOT NULL DEFAULT 0,
     by_region_json      TEXT    NOT NULL DEFAULT '{}',     -- {"IN":12,"SG":4,"US":210,"EU":60,"REMOTE":9}
     not_covered_note    TEXT,                              -- honest "what we could not cover"
     created_at          DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))

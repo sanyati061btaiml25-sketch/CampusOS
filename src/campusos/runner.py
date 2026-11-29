@@ -416,6 +416,11 @@ def _profile_version_hash(profile: dict[str, Any], intent: dict[str, Any]) -> st
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _sql_in_placeholders(ids: set[int]) -> tuple[str, list[int]]:
+    ordered = sorted(ids)
+    return ",".join("?" for _ in ordered), ordered
+
+
 def _run_verify_stage(
     conn: sqlite3.Connection,
     run_id: int,
@@ -424,18 +429,33 @@ def _run_verify_stage(
     budget: Budget,
     *,
     today: dt.date,
+    candidate_ids: set[int] | None = None,
 ) -> int:
     with conn:
         conn.execute("UPDATE runs SET stage='verify' WHERE id=?", (run_id,))
     _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="verify")
 
-    opp_rows = conn.execute(
-        """SELECT o.*, s.platform AS source_platform,
-                  lt.text AS sanitized_text, lt.findings_json AS findings_json
-           FROM opportunities o
-           JOIN sources s ON s.id = o.source_id
-           LEFT JOIN listing_text lt ON lt.opportunity_id = o.id"""
-    ).fetchall()
+    if candidate_ids is not None and len(candidate_ids) == 0:
+        opp_rows = []
+    elif candidate_ids is not None:
+        ph, params = _sql_in_placeholders(candidate_ids)
+        opp_rows = conn.execute(
+            f"""SELECT o.*, s.platform AS source_platform,
+                       lt.text AS sanitized_text, lt.findings_json AS findings_json
+                FROM opportunities o
+                JOIN sources s ON s.id = o.source_id
+                LEFT JOIN listing_text lt ON lt.opportunity_id = o.id
+                WHERE o.id IN ({ph})""",
+            params,
+        ).fetchall()
+    else:
+        opp_rows = conn.execute(
+            """SELECT o.*, s.platform AS source_platform,
+                      lt.text AS sanitized_text, lt.findings_json AS findings_json
+               FROM opportunities o
+               JOIN sources s ON s.id = o.source_id
+               LEFT JOIN listing_text lt ON lt.opportunity_id = o.id"""
+        ).fetchall()
 
     verified_c = review_c = expired_c = 0
     for row in opp_rows:
@@ -499,6 +519,7 @@ def _run_match_stage(
     budget: Budget,
     *,
     today: dt.date,
+    candidate_ids: set[int] | None = None,
 ) -> int:
     with conn:
         conn.execute("UPDATE runs SET stage='match' WHERE id=?", (run_id,))
@@ -509,7 +530,19 @@ def _run_match_stage(
         r["profile_id"]: dict(r)
         for r in conn.execute("SELECT * FROM search_intent").fetchall()
     }
-    opps = [dict(r) for r in conn.execute("SELECT * FROM opportunities WHERE removed_at IS NULL").fetchall()]
+    if candidate_ids is not None and len(candidate_ids) == 0:
+        opps = []
+    elif candidate_ids is not None:
+        ph, params = _sql_in_placeholders(candidate_ids)
+        opps = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM opportunities WHERE removed_at IS NULL AND id IN ({ph})",
+                params,
+            ).fetchall()
+        ]
+    else:
+        opps = [dict(r) for r in conn.execute("SELECT * FROM opportunities WHERE removed_at IS NULL").fetchall()]
 
     evaluated_c = unchanged_c = 0
     ts = now_iso()
@@ -589,6 +622,8 @@ def _run_rank_stage(
     seq: int,
     result: RunResult,
     budget: Budget,
+    *,
+    candidate_ids: set[int] | None = None,
 ) -> int:
     with conn:
         conn.execute("UPDATE runs SET stage='rank' WHERE id=?", (run_id,))
@@ -606,17 +641,34 @@ def _run_rank_stage(
             result.stop_reason = budget.stop_reason
             break
 
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT m.opportunity_id, m.eligibility, m.score,
-                          o.deadline, o.first_seen_at, o.group_key
-                   FROM matches m
-                   JOIN opportunities o ON o.id = m.opportunity_id
-                   WHERE m.profile_id = ? AND o.removed_at IS NULL AND o.status != 'expired'""",
-                (pid,),
-            ).fetchall()
-        ]
+        if candidate_ids is not None and len(candidate_ids) == 0:
+            rows = []
+        elif candidate_ids is not None:
+            ph, params = _sql_in_placeholders(candidate_ids)
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""SELECT m.opportunity_id, m.eligibility, m.score,
+                               o.deadline, o.first_seen_at, o.group_key
+                        FROM matches m
+                        JOIN opportunities o ON o.id = m.opportunity_id
+                        WHERE m.profile_id = ? AND o.removed_at IS NULL
+                          AND o.status != 'expired' AND o.id IN ({ph})""",
+                    [pid, *params],
+                ).fetchall()
+            ]
+        else:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """SELECT m.opportunity_id, m.eligibility, m.score,
+                              o.deadline, o.first_seen_at, o.group_key
+                       FROM matches m
+                       JOIN opportunities o ON o.id = m.opportunity_id
+                       WHERE m.profile_id = ? AND o.removed_at IS NULL AND o.status != 'expired'""",
+                    (pid,),
+                ).fetchall()
+            ]
         positions = rank_profile_matches(rows)
         with conn:
             conn.execute("UPDATE matches SET ranked_position=NULL WHERE profile_id=?", (pid,))
@@ -640,6 +692,8 @@ def _run_decide_stage(
     seq: int,
     result: RunResult,
     budget: Budget,
+    *,
+    candidate_ids: set[int] | None = None,
 ) -> int:
     with conn:
         conn.execute("UPDATE runs SET stage='decide' WHERE id=?", (run_id,))
@@ -660,18 +714,36 @@ def _run_decide_stage(
             break
 
         pid = prof["id"]
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT m.*, o.status AS opp_status, o.group_key AS opp_group_key,
-                          o.content_hash AS opp_content_hash
-                   FROM matches m
-                   JOIN opportunities o ON o.id = m.opportunity_id
-                   WHERE m.profile_id = ? AND o.removed_at IS NULL AND o.status != 'expired'
-                   ORDER BY (m.ranked_position IS NULL) ASC, m.ranked_position ASC, m.id ASC""",
-                (pid,),
-            ).fetchall()
-        ]
+        if candidate_ids is not None and len(candidate_ids) == 0:
+            rows = []
+        elif candidate_ids is not None:
+            ph, params = _sql_in_placeholders(candidate_ids)
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""SELECT m.*, o.status AS opp_status, o.group_key AS opp_group_key,
+                               o.content_hash AS opp_content_hash
+                        FROM matches m
+                        JOIN opportunities o ON o.id = m.opportunity_id
+                        WHERE m.profile_id = ? AND o.removed_at IS NULL
+                          AND o.status != 'expired' AND o.id IN ({ph})
+                        ORDER BY (m.ranked_position IS NULL) ASC, m.ranked_position ASC, m.id ASC""",
+                    [pid, *params],
+                ).fetchall()
+            ]
+        else:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """SELECT m.*, o.status AS opp_status, o.group_key AS opp_group_key,
+                              o.content_hash AS opp_content_hash
+                       FROM matches m
+                       JOIN opportunities o ON o.id = m.opportunity_id
+                       WHERE m.profile_id = ? AND o.removed_at IS NULL AND o.status != 'expired'
+                       ORDER BY (m.ranked_position IS NULL) ASC, m.ranked_position ASC, m.id ASC""",
+                    (pid,),
+                ).fetchall()
+            ]
         notified_so_far = 0
         for m in rows:
             opp = {
@@ -945,15 +1017,29 @@ def _compute_coverage_stats(conn: sqlite3.Connection) -> tuple[int, dict[str, in
     return len(groups), by_region
 
 
-def _write_coverage_profiles(conn: sqlite3.Connection, run_id: int) -> None:
+def _write_coverage_profiles(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    candidate_ids: set[int] | None = None,
+) -> None:
     profiles = conn.execute("SELECT id FROM profile").fetchall()
     intents = {
         r["profile_id"]: r["seniority_json"]
         for r in conn.execute("SELECT profile_id, seniority_json FROM search_intent").fetchall()
     }
-    opps = conn.execute(
-        "SELECT seniority FROM opportunities WHERE removed_at IS NULL AND status != 'expired'"
-    ).fetchall()
+    if candidate_ids is not None and len(candidate_ids) == 0:
+        opps = []
+    elif candidate_ids is not None:
+        ph, params = _sql_in_placeholders(candidate_ids)
+        opps = conn.execute(
+            f"SELECT seniority FROM opportunities WHERE removed_at IS NULL AND status != 'expired' AND id IN ({ph})",
+            params,
+        ).fetchall()
+    else:
+        opps = conn.execute(
+            "SELECT seniority FROM opportunities WHERE removed_at IS NULL AND status != 'expired'"
+        ).fetchall()
     for p in profiles:
         pid = p["id"]
         try:
@@ -1050,6 +1136,7 @@ def execute_run(
     result = RunResult(run_id=run_id, state="running")
     seq = 0
     candidate_list: list[Any] = []
+    candidate_opp_ids: set[int] = set()
     extracted_count: int = 0
 
     try:
@@ -1253,7 +1340,7 @@ def execute_run(
 
             _audit(
                 conn, run_id, seq := seq + 1, type="stage_end", stage="prefilter",
-                result_summary=f"candidates={len(candidate_list)}",
+                result_summary=f"candidates={len(candidate_list)} after_prefilter={len(candidate_list)}",
             )
 
         # ------------------------------------------------------------------
@@ -1434,16 +1521,30 @@ def execute_run(
         # ------------------------------------------------------------------
         # STAGES: VERIFY -> MATCH -> RANK -> DECIDE -> ACT
         # ------------------------------------------------------------------
+        # Scope verify/match/rank/decide/review_queue strictly to candidates
+        # (selected by prefilter or having an extractions row).
+        candidate_opp_ids = {c.opportunity_id for c in candidate_list}
+        ext_opp_rows = conn.execute("SELECT DISTINCT opportunity_id FROM extractions").fetchall()
+        candidate_opp_ids.update(r["opportunity_id"] for r in ext_opp_rows)
+
         today = dt.datetime.now(dt.timezone.utc).date()
 
         if not result.stop_reason:
-            seq = _run_verify_stage(conn, run_id, seq, result, budget, today=today)
+            seq = _run_verify_stage(
+                conn, run_id, seq, result, budget, today=today, candidate_ids=candidate_opp_ids
+            )
         if not result.stop_reason:
-            seq = _run_match_stage(conn, run_id, seq, result, budget, today=today)
+            seq = _run_match_stage(
+                conn, run_id, seq, result, budget, today=today, candidate_ids=candidate_opp_ids
+            )
         if not result.stop_reason:
-            seq = _run_rank_stage(conn, run_id, seq, result, budget)
+            seq = _run_rank_stage(
+                conn, run_id, seq, result, budget, candidate_ids=candidate_opp_ids
+            )
         if not result.stop_reason:
-            seq = _run_decide_stage(conn, run_id, seq, result, budget)
+            seq = _run_decide_stage(
+                conn, run_id, seq, result, budget, candidate_ids=candidate_opp_ids
+            )
 
         after_dedup_count, by_region_map = _compute_coverage_stats(conn)
         if not result.stop_reason:
@@ -1485,14 +1586,17 @@ def execute_run(
                     """INSERT OR REPLACE INTO coverage
                            (run_id, sources_checked, sources_skipped, sources_failed,
                             listings_found, listings_unchanged, after_dedup,
+                            after_prefilter, after_extract,
                             by_region_json, not_covered_note)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                     (run_id, result.sources_checked, result.sources_skipped,
                      result.sources_failed, result.listings_found,
                      result.listings_unchanged,
-                     after_dedup_count, json.dumps(by_region_map), not_cov),
+                     after_dedup_count,
+                     len(candidate_list), extracted_count,
+                     json.dumps(by_region_map), not_cov),
                 )
-                _write_coverage_profiles(conn, run_id)
+                _write_coverage_profiles(conn, run_id, candidate_ids=candidate_opp_ids)
                 conn.execute(
                     "UPDATE daemon_status SET current_run_id=NULL WHERE id=1"
                 )
