@@ -308,7 +308,12 @@ export function mapApiOpportunityToUi(item: ApiOpportunityItem): Opportunity {
     durationLabel: empType === 'Internship' ? 'Internship' : 'Full-Time',
     location: item.location_raw || city,
     cityTag: city,
-    workMode: item.remote_ok ? 'Remote' : 'On-site',
+    workMode:
+      item.remote_ok ||
+      (item.location_raw || '').toLowerCase().includes('remote') ||
+      item.remote_scope === 'worldwide'
+        ? 'Remote'
+        : 'On-site',
     track: 'Software & Backend',
     compensation: null,
     monthlyStipendInr: null,

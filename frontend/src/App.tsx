@@ -164,14 +164,14 @@ export const App: React.FC = () => {
             : stageIdx >= 0
             ? Math.round(((stageIdx + 1) / PIPELINE_STAGES.length) * 100)
             : 0,
-        heartbeatAt: statusRes.daemon.heartbeat_at || nowIstString(),
-        requestsUsed: statusRes.budget.used_requests,
-        requestsLimit: statusRes.budget.caps.requests,
-        tokensUsed: statusRes.budget.used_tokens,
-        tokensLimit: statusRes.budget.caps.tokens,
-        estimatedCostUsd: statusRes.budget.used_usd,
-        costLimitUsd: statusRes.budget.caps.usd,
-        timeLimitSeconds: statusRes.budget.caps.seconds,
+        heartbeatAt: statusRes.daemon?.heartbeat_at || nowIstString(),
+        requestsUsed: statusRes.budget?.used_requests ?? 0,
+        requestsLimit: statusRes.budget?.caps?.requests ?? prev.requestsLimit,
+        tokensUsed: statusRes.budget?.used_tokens ?? 0,
+        tokensLimit: statusRes.budget?.caps?.tokens ?? prev.tokensLimit,
+        estimatedCostUsd: statusRes.budget?.used_usd ?? 0,
+        costLimitUsd: statusRes.budget?.caps?.usd ?? prev.costLimitUsd,
+        timeLimitSeconds: statusRes.budget?.caps?.seconds ?? prev.timeLimitSeconds,
         killSwitchDbFlag: statusRes.kill_switch,
         killSwitchFileFlag: statusRes.kill_switch,
       }));
