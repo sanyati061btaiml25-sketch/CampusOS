@@ -16,9 +16,9 @@ See [`docs/AGENT.md`](docs/AGENT.md) for the full architecture and [`docs/SAFETY
 | Parse (Greenhouse, Lever, Himalayas), upsert, change detection | ✅ Working |
 | Prefilter & detail fetch (sanitized HTML, hidden content detection) | ✅ Working |
 | Extract (rules-first, optional tool-less LLM, schema validator) | ✅ Working |
-| Verify, dedupe, match, rank, decide | 🔧 In progress |
-| Digest + .ics actions, review queue | 📋 Planned |
-| Trap Pack, replay mode | 📋 Planned |
+| Verify, dedupe, match, rank, decide | ✅ Working |
+| Digest + .ics actions, review queue | ✅ Working |
+| Trap Pack | 🔧 In progress |
 
 ---
 
@@ -234,11 +234,11 @@ Every `CREATE` uses `IF NOT EXISTS` and every seed `INSERT` uses `OR IGNORE` —
 | `opportunities` | Canonical, deduplicated listings |
 | `profile` | User profiles (3 synthetic seeds) |
 | `search_intent` | Per-profile search preferences |
-| `matches` | One row per (opportunity × profile) — populated when match stage is complete |
-| `review_queue` | Items that need a human decision — populated when review logic is complete |
-| `actions` | Outbound digests and calendar invites — planned |
+| `matches` | One row per (opportunity × profile) — populated by `match`/`rank`/`decide` |
+| `review_queue` | Items that need a human decision — populated by `extract`/`verify`/`match` |
+| `actions` | Outbound digests and `.ics` calendar invites written to `SANDBOX_INBOX` |
 | `events` | Append-only audit trail |
-| `settings` | Kill switch, budget caps, interval, mode |
+| `settings` | Kill switch, budget caps, interval, mode, `notify_threshold` (`0.55`), `max_notify_per_run` (`10`) |
 | `daemon_status` | Single heartbeat row |
 
 | Variable | Default | Description |
@@ -246,7 +246,7 @@ Every `CREATE` uses `IF NOT EXISTS` and every seed `INSERT` uses `OR IGNORE` —
 | `CAMPUSOS_DB` | `data/campusos.db` | Path to the SQLite database |
 | `CAMPUSOS_MODE` | `live` | `live` / `mock` / `replay` |
 | `KILL_FILE` | `data/KILL` | Touch this file to stop the daemon |
-| `SANDBOX_INBOX` | `outbox/` | Directory for generated digest files (planned) |
+| `SANDBOX_INBOX` | `outbox/` | Directory for generated digest and `.ics` files |
 
 ---
 

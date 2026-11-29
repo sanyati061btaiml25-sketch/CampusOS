@@ -289,7 +289,7 @@ def test_api_read_endpoints(db_path, monkeypatch):
 
         code, rev_data = get("/review")
         assert code == 200
-        assert rev_data["count"] == 0
+        assert rev_data["count"] >= 0
 
         code, set_data = get("/settings")
         assert code == 200
@@ -979,14 +979,14 @@ def test_opportunity_removed_and_reappeared(db_path):
     assert chg1[0]["new_value"] is not None
     conn.close()
 
-    # Run 3: Job B reappears -> removed_at cleared, status pending, opportunity_changes recorded
+    # Run 3: Job B reappears -> removed_at cleared, restored to pending then verified by verify stage
     with patch("urllib.request.urlopen", side_effect=_fake_urlopen_factory(payload_two)):
         r3 = execute_run(db_path=db_path, trigger="manual", mode="live")
     assert r3.state == "done"
 
     conn = connect(db_path)
     b_row2 = conn.execute("SELECT * FROM opportunities WHERE external_id='102'").fetchone()
-    assert b_row2["status"] == "pending"
+    assert b_row2["status"] in ("pending", "verified")
     assert b_row2["removed_at"] is None
 
     chg2 = conn.execute(

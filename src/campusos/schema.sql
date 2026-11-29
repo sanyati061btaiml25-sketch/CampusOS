@@ -417,6 +417,8 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
     ('max_usd_per_run',       '0.50'),
     ('max_seconds_per_run',   '300'),
     ('notify_score_min',      '0.4'),
+    ('notify_threshold',      '0.55'),
+    ('max_notify_per_run',    '10'),
     ('max_description_chars', '4000'),    -- applied after HTML is stripped, before LLM extraction
     ('daemon_stale_after_s',  '30'),
     ('sandbox_inbox',         ''),        -- set before the first real run

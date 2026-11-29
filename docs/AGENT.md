@@ -2,7 +2,7 @@
 
 ## Overview
 
-CampusOS is an **autonomous opportunity-finding agent**. It watches public job boards, deduplicates listings by content hash, and builds a searchable local database. Eligibility matching, scoring, review routing, and digest delivery are in progress.
+CampusOS is an **autonomous opportunity-finding agent**. It watches public job boards, deduplicates listings by content hash, verifies listings, matches and scores them against profiles, routes ambiguous items for review, and writes local digest and calendar reminder files.
 
 **It never auto-applies.**
 
@@ -50,19 +50,32 @@ scheduler tick  (daemon.py – every interval_s seconds)
            │          • Schema validation with verbatim evidence requirement
            │          • Caches results in extractions by (opp_id, content_hash)
            │
-           ├─ match   [stub – in progress]                                       🔧
-           │          Planned: rules-first eligibility × profile, 0–1 score,
-           │          notify / queue / skip decision per (opportunity, profile)
+           ├─ verify  Deterministic verification (verifier.py)                  ✅
+           │          • Deadline evidence check, expiry, conflict handling
+           │          • Domain mismatch propagation + scam signal rules
+           │          • Informational hidden_content flagging + confidence
+           │          • Queues review items idempotently
            │
-           └─ done    Finalise run row, write coverage summary                   ✅
+           ├─ match   Deterministic eligibility + 0–1 scoring (matcher.py)      ✅
+           │          • Hard filters: seniority, experience, education, grad window,
+           │            location/remote scope, work authorisation
+           │          • Weighted 0–1 score when eligible (skills, role, seniority,
+           │            location, deadline, confidence); unknown stays unknown
+           │          • Skips re-evaluation when content_hash & profile hash match
+           │
+           ├─ rank    Per-profile deterministic ranking + group_key dedupe      ✅
+           │
+           ├─ decide  notify / queue / skip / backed_off per match              ✅
+           │          • Respects notify_threshold (0.55) and max_notify_per_run (10)
+           │          • Backs off already-notified items unless key fields changed
+           │
+           ├─ act     Sandbox outbox actions (digest + .ics)                    ✅
+           │          • Writes digest_<run>_<profile>.html/.txt + .ics to SANDBOX_INBOX
+           │          • Sets matches.first_notified_at after digest write
+           │
+           └─ done    Finalise run row, write coverage + coverage_profile       ✅
                       Clear daemon_status.current_run_id, append audit events
 ```
-
-Planned stages not yet in the pipeline:
-- **verify** — apply-link domain check, corroboration
-- **actions** — digest file + .ics calendar invite generation
-- **review** — route flagged items to `review_queue`
-- **replay** — re-run from saved raw payloads in `data/raw/`
 
 ---
 
@@ -87,7 +100,7 @@ runs.state:   running → done
                       → stopped   (kill_switch, kill_file, budget cap)
                       → failed    (unhandled exception)
 
-runs.stage:   plan → fetch → parse → upsert → prefilter → detail → extract → match → done
+runs.stage:   plan → fetch → parse → upsert → prefilter → detail → extract → verify → match → rank → decide → act → done
 ```
 
 ---
