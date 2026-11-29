@@ -10,7 +10,12 @@ from pathlib import Path
 import pytest
 
 from campusos.db import connect, init_db
-from campusos.extractors import AnthropicProvider, OpenAICompatProvider, RulesExtractor
+from campusos.extractors import (
+    AnthropicProvider,
+    OpenAICompatProvider,
+    RulesExtractor,
+    normalize_location,
+)
 from campusos.gateway import Gateway
 from tests.conftest import _REAL_REPO_ROOT, snapshot_dir
 
@@ -57,7 +62,54 @@ def test_rules_two_different_dates_record_conflict():
     text = "Apply before 15 Jan 2027. Note: applications close on 20 Jan 2027."
     res = RulesExtractor.extract(text, title="Data Intern")
     assert res.deadline is None
+    assert res.deadline_kind == "unknown"
     assert "deadline_conflict" in res.evidence
+
+
+@pytest.mark.parametrize("text", [
+    "Early deadline is 2026-12-05, while final portal cutoff is 2026-12-15.",
+    "Round 1 closes 2026-12-04 and HR portal states final date 2026-12-18.",
+    "Listed deadline 2026-12-09 in summary and 2026-12-24 in footer.",
+])
+def test_rules_deadline_conflict_variants(text: str):
+    res = RulesExtractor.extract(text, title="SWE Intern")
+    assert res.deadline is None
+    assert res.deadline_kind == "unknown"
+    assert "deadline_conflict" in res.evidence
+
+
+def test_rules_same_date_repeated_and_non_deadline_dates_ignored():
+    text = (
+        "Posted on 2026-11-01. Candidates graduating in 2027 may apply. "
+        "Apply by 2026-12-15. Deadline is 2026-12-15."
+    )
+    res = RulesExtractor.extract(text, title="SWE Intern")
+    assert res.deadline == "2026-12-15"
+    assert res.deadline_kind == "fixed"
+    assert "deadline_conflict" not in res.evidence
+
+
+def test_rules_grad_year_ranges_and_single():
+    r_range = RulesExtractor.extract("Graduating in 2026 or 2027.", title="Intern")
+    assert r_range.grad_year_min == 2026
+    assert r_range.grad_year_max == 2027
+
+    r_single = RulesExtractor.extract("Graduating in 2027.", title="Intern")
+    assert r_single.grad_year_min == 2027
+    assert r_single.grad_year_max == 2027
+
+    r_class = RulesExtractor.extract("Open to class of 2027.", title="Intern")
+    assert r_class.grad_year_min == 2027
+    assert r_class.grad_year_max == 2027
+
+
+def test_normalize_location_concrete_city_sets_remote_scope_none():
+    locs, countries, remote_ok, remote_scope, regions = normalize_location("Bengaluru, India")
+    assert "Bengaluru" in locs
+    assert "IN" in countries
+    assert remote_ok == 0
+    assert remote_scope == "none"
+    assert regions == []
 
 
 # ---------------------------------------------------------------------------

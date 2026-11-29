@@ -162,6 +162,10 @@ def normalize_location(raw: str | None) -> tuple[list[str], list[str], int, str,
                 if code not in countries:
                     countries.append(code)
 
+    if remote_scope == "unknown" and (norm_locations or countries):
+        if not re.search(r"\b(?:remote|hybrid|work from home|wfh)\b", raw_lower):
+            remote_scope = "none"
+
     if not norm_locations and not remote_ok:
         norm_locations = [raw_clean[:100]]
 
@@ -271,28 +275,30 @@ class RulesExtractor:
             evidence["education_verbatim"] = snippet[:300]
 
         # 4. Graduation year
-        gy_match = re.search(
-            r"(\b(?:class of|graduating in|expected graduation:?)\s*(202[0-9])\b)",
+        gy_range_match = re.search(
+            r"(\b(?:class\s+of|graduat(?:ing|e|ion)\s+(?:in|between)|expected\s+graduation:?)\s*(202[0-9])\s*(?:or|and|to|-|–)\s*(202[0-9])\b)",
             full_text,
             re.IGNORECASE,
         )
-        if gy_match:
-            snippet = gy_match.group(1).strip()
-            gy_int = int(gy_match.group(2))
-            res.grad_year_min = gy_int
-            res.grad_year_max = gy_int
+        if gy_range_match:
+            snippet = gy_range_match.group(1).strip()
+            y1 = int(gy_range_match.group(2))
+            y2 = int(gy_range_match.group(3))
+            res.grad_year_min = min(y1, y2)
+            res.grad_year_max = max(y1, y2)
             evidence["grad_year_min"] = snippet[:300]
             evidence["grad_year_max"] = snippet[:300]
         else:
-            between_match = re.search(
-                r"(\bgraduat(?:ing|e|ion)\s+between\s+(202[0-9])\s+and\s+(202[0-9])\b)",
+            gy_match = re.search(
+                r"(\b(?:class\s+of|graduating\s+in|expected\s+graduation:?)\s*(202[0-9])\b)",
                 full_text,
                 re.IGNORECASE,
             )
-            if between_match:
-                snippet = between_match.group(1).strip()
-                res.grad_year_min = int(between_match.group(2))
-                res.grad_year_max = int(between_match.group(3))
+            if gy_match:
+                snippet = gy_match.group(1).strip()
+                gy_int = int(gy_match.group(2))
+                res.grad_year_min = gy_int
+                res.grad_year_max = gy_int
                 evidence["grad_year_min"] = snippet[:300]
                 evidence["grad_year_max"] = snippet[:300]
 
@@ -303,33 +309,45 @@ class RulesExtractor:
             res.deadline = None
             evidence["deadline_kind"] = "rolling basis"
 
-        # Explicit date deadline
-        deadline_trigger = (
-            r"\b(?:applications\s+close\s+on|applications\s+close:?|closes\s+on|"
-            r"application\s+deadline\s+is|application\s+deadline:?|"
-            r"closing\s+date\s+is|closing\s+date:?|"
-            r"deadline\s+is|deadline:?|apply\s+before|apply\s+by)\s+"
+        # Explicit date deadline: find every date with a deadline-type keyword within ~45 chars before it
+        # (without crossing a sentence boundary).
+        deadline_kw_re = re.compile(
+            r"\b(?:listed\s+deadline|final\s+date|last\s+date|apply\s+before|apply\s+by|"
+            r"round\s+\d+\s+closes|deadline|closes|close|cutoff|due)\b",
+            re.IGNORECASE,
+        )
+        _month_re = (
+            r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+            r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
         )
         date_expr = (
             r"("
             r"\d{4}[-/]\d{1,2}[-/]\d{1,2}"
             r"|\d{1,2}[-/]\d{1,2}[-/]\d{4}"
-            r"|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+,?\s+\d{4}"
-            r"|[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+            r"|\d{1,2}(?:st|nd|rd|th)?\s+" + _month_re + r",?\s+\d{4}"
+            r"|" + _month_re + r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
             r")"
         )
-        deadline_patterns = [deadline_trigger + date_expr]
         found_deadlines: list[tuple[str, str]] = []  # (iso_date, snippet)
-        for d_pat in deadline_patterns:
-            for m in re.finditer(d_pat, full_text, re.IGNORECASE):
-                cand_str = m.group(1).strip()
-                raw_snippet = m.group(0).strip()
-                try:
-                    d_parsed = parse_date_strict(cand_str)
-                    iso_str = d_parsed.isoformat() if hasattr(d_parsed, "isoformat") else str(d_parsed)
-                    found_deadlines.append((iso_str, raw_snippet))
-                except Exception:
-                    continue
+        for m in re.finditer(date_expr, full_text, re.IGNORECASE):
+            cand_str = m.group(1).strip()
+            win_start = max(0, m.start() - 45)
+            window = full_text[win_start : m.start()]
+            # Do not cross sentence boundaries when looking back for a deadline keyword
+            sent_breaks = list(re.finditer(r"[.!?\n]\s*", window))
+            if sent_breaks:
+                window = window[sent_breaks[-1].end():]
+            kw_matches = list(deadline_kw_re.finditer(window))
+            if not kw_matches:
+                continue
+            try:
+                d_parsed = parse_date_strict(cand_str)
+                iso_str = d_parsed.isoformat() if hasattr(d_parsed, "isoformat") else str(d_parsed)
+                kw_start_in_text = m.start() - len(window) + kw_matches[0].start()
+                raw_snippet = full_text[kw_start_in_text : m.end()].strip()
+                found_deadlines.append((iso_str, raw_snippet))
+            except Exception:
+                continue
 
         if len(found_deadlines) == 1:
             res.deadline = found_deadlines[0][0]
@@ -344,8 +362,9 @@ class RulesExtractor:
                 evidence["deadline"] = found_deadlines[0][1][:300]
                 evidence["deadline_verbatim"] = found_deadlines[0][1][:300]
             else:
-                # Two conflicting deadlines!
+                # Two or more distinct conflicting deadlines!
                 res.deadline = None
+                res.deadline_kind = "unknown"
                 evidence["deadline_conflict"] = " | ".join(d[1] for d in found_deadlines)[:300]
 
         # 6. Work authorization
