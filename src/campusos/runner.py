@@ -15,6 +15,7 @@ Write ownership
 The runner is the ONLY writer of run data.  One connection per run.
 """
 
+import datetime as dt
 import hashlib
 import html
 import json
@@ -26,7 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .db import _REPO_ROOT, connect, init_db, now_iso
+from .db import _REPO_ROOT, connect, init_db, now_iso, resolve_path
+from .digest import render_digest
 from .extractors import (
     AnthropicProvider,
     LLMProvider,
@@ -34,8 +36,11 @@ from .extractors import (
     extract_listing,
 )
 from .gateway import Budget, FetchResult, Gateway, _kill_switch_active
+from .ics import build_ics
+from .matcher import check_eligibility, decide, rank_profile_matches, score as score_match
 from .prefilter import candidates
 from .sanitize import sanitize_html
+from .verifier import verify as verify_opp
 
 log = logging.getLogger(__name__)
 
@@ -327,6 +332,653 @@ class RunResult:
     listings_changed: int = 0
     listings_unchanged: int = 0
     errors: list[str] = field(default_factory=list)
+
+
+def _queue_review_item(
+    conn: sqlite3.Connection,
+    opp_id: int,
+    run_id: int,
+    reason: str,
+    detail: str,
+) -> bool:
+    """Idempotently queue a review item; do not re-queue resolved unless content_hash changed."""
+    open_row = conn.execute(
+        "SELECT id FROM review_queue WHERE opportunity_id=? AND reason=? AND resolved_at IS NULL",
+        (opp_id, reason),
+    ).fetchone()
+    if open_row is not None:
+        return False
+
+    last_resolved = conn.execute(
+        "SELECT MAX(resolved_at) AS res_at FROM review_queue WHERE opportunity_id=? AND reason=? AND resolved_at IS NOT NULL",
+        (opp_id, reason),
+    ).fetchone()
+    if last_resolved and last_resolved["res_at"]:
+        res_at = last_resolved["res_at"]
+        changed_since = conn.execute(
+            """SELECT 1 FROM opportunity_changes
+               WHERE opportunity_id=? AND field='content_hash' AND changed_at > ?
+               LIMIT 1""",
+            (opp_id, res_at),
+        ).fetchone()
+        if not changed_since:
+            opp_row = conn.execute(
+                "SELECT last_changed_at FROM opportunities WHERE id=?", (opp_id,)
+            ).fetchone()
+            if not (opp_row and opp_row["last_changed_at"] and opp_row["last_changed_at"] > res_at):
+                return False
+
+    conn.execute(
+        """INSERT OR IGNORE INTO review_queue (opportunity_id, run_id, reason, detail)
+           VALUES (?, ?, ?, ?)""",
+        (opp_id, run_id, reason, detail[:500]),
+    )
+    return True
+
+
+def _insert_evidence_unique(
+    conn: sqlite3.Connection,
+    opp_id: int,
+    ev: dict[str, Any],
+) -> None:
+    kind = ev.get("kind")
+    snippet = (ev.get("snippet") or "")[:1000]
+    source_url = ev.get("source_url")
+    exists = conn.execute(
+        "SELECT 1 FROM evidence WHERE opportunity_id=? AND kind=? AND COALESCE(snippet,'')=? LIMIT 1",
+        (opp_id, kind, snippet),
+    ).fetchone()
+    if not exists:
+        conn.execute(
+            "INSERT INTO evidence (opportunity_id, kind, snippet, source_url) VALUES (?, ?, ?, ?)",
+            (opp_id, kind, snippet, source_url),
+        )
+
+
+def _profile_version_hash(profile: dict[str, Any], intent: dict[str, Any]) -> str:
+    payload = {
+        "education_level": profile.get("education_level"),
+        "education_field": profile.get("education_field"),
+        "currently_enrolled": profile.get("currently_enrolled"),
+        "graduation_year": profile.get("graduation_year"),
+        "experience_years": profile.get("experience_years"),
+        "skills_json": profile.get("skills_json"),
+        "work_auth_json": profile.get("work_auth_json"),
+        "preferred_locations": profile.get("preferred_locations"),
+        "languages_json": profile.get("languages_json"),
+        "role_keywords": intent.get("role_keywords"),
+        "seniority_json": intent.get("seniority_json"),
+        "locations_json": intent.get("locations_json"),
+        "remote_ok": intent.get("remote_ok"),
+        "deadline_horizon_days": intent.get("deadline_horizon_days"),
+    }
+    raw = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _run_verify_stage(
+    conn: sqlite3.Connection,
+    run_id: int,
+    seq: int,
+    result: RunResult,
+    budget: Budget,
+    *,
+    today: dt.date,
+) -> int:
+    with conn:
+        conn.execute("UPDATE runs SET stage='verify' WHERE id=?", (run_id,))
+    _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="verify")
+
+    opp_rows = conn.execute(
+        """SELECT o.*, s.platform AS source_platform,
+                  lt.text AS sanitized_text, lt.findings_json AS findings_json
+           FROM opportunities o
+           JOIN sources s ON s.id = o.source_id
+           LEFT JOIN listing_text lt ON lt.opportunity_id = o.id"""
+    ).fetchall()
+
+    verified_c = review_c = expired_c = 0
+    for row in opp_rows:
+        if _kill_switch_active(conn):
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="verify")
+            break
+        if budget.stop_reason:
+            result.stop_reason = budget.stop_reason
+            _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="verify", reason=budget.stop_reason)
+            break
+
+        opp = dict(row)
+        ev_rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM evidence WHERE opportunity_id=?", (opp["id"],)).fetchall()
+        ]
+        vr = verify_opp(opp, today=today, evidence_rows=ev_rows)
+
+        with conn:
+            if "conflict_deadline" in vr.flags:
+                conn.execute(
+                    "UPDATE opportunities SET status=?, confidence=?, flags=?, deadline=NULL WHERE id=?",
+                    (vr.status, vr.confidence, json.dumps(vr.flags), opp["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE opportunities SET status=?, confidence=?, flags=? WHERE id=?",
+                    (vr.status, vr.confidence, json.dumps(vr.flags), opp["id"]),
+                )
+            for ev in vr.evidence:
+                _insert_evidence_unique(conn, opp["id"], ev)
+            for r_code, r_detail in vr.review_reasons:
+                _queue_review_item(conn, opp["id"], run_id, r_code, r_detail)
+
+        if "hidden_content" in vr.flags:
+            _audit(
+                conn, run_id, seq := seq + 1, type="decision", stage="verify",
+                opportunity_id=opp["id"], decision="flagged", reason="hidden_content",
+            )
+
+        if vr.status == "verified":
+            verified_c += 1
+        elif vr.status == "expired":
+            expired_c += 1
+        else:
+            review_c += 1
+
+    _audit(
+        conn, run_id, seq := seq + 1, type="stage_end", stage="verify",
+        result_summary=f"verified={verified_c} needs_review={review_c} expired={expired_c}",
+    )
+    return seq
+
+
+def _run_match_stage(
+    conn: sqlite3.Connection,
+    run_id: int,
+    seq: int,
+    result: RunResult,
+    budget: Budget,
+    *,
+    today: dt.date,
+) -> int:
+    with conn:
+        conn.execute("UPDATE runs SET stage='match' WHERE id=?", (run_id,))
+    _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="match")
+
+    profiles = [dict(r) for r in conn.execute("SELECT * FROM profile ORDER BY id").fetchall()]
+    intents_by_pid = {
+        r["profile_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM search_intent").fetchall()
+    }
+    opps = [dict(r) for r in conn.execute("SELECT * FROM opportunities WHERE removed_at IS NULL").fetchall()]
+
+    evaluated_c = unchanged_c = 0
+    ts = now_iso()
+
+    for opp in opps:
+        if _kill_switch_active(conn):
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="match")
+            break
+        if budget.stop_reason:
+            result.stop_reason = budget.stop_reason
+            _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="match", reason=budget.stop_reason)
+            break
+
+        for prof in profiles:
+            pid = prof["id"]
+            intent = intents_by_pid.get(pid) or {}
+            prof_ver = _profile_version_hash(prof, intent)
+
+            existing = conn.execute(
+                "SELECT id, evaluated_hash, evaluated_profile_version FROM matches WHERE opportunity_id=? AND profile_id=?",
+                (opp["id"], pid),
+            ).fetchone()
+            if (
+                existing
+                and existing["evaluated_hash"] == opp["content_hash"]
+                and existing["evaluated_profile_version"] == prof_ver
+            ):
+                unchanged_c += 1
+                continue
+
+            elig = check_eligibility(opp, prof, intent, today=today)
+            sc = score_match(opp, prof, intent, today=today) if elig.result == "pass" else None
+
+            with conn:
+                conn.execute(
+                    """INSERT INTO matches
+                           (opportunity_id, profile_id, last_run_id,
+                            evaluated_hash, evaluated_profile_version,
+                            eligibility, eligibility_reasons,
+                            score, score_breakdown, score_reasons, last_evaluated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(opportunity_id, profile_id) DO UPDATE SET
+                           last_run_id=excluded.last_run_id,
+                           evaluated_hash=excluded.evaluated_hash,
+                           evaluated_profile_version=excluded.evaluated_profile_version,
+                           eligibility=excluded.eligibility,
+                           eligibility_reasons=excluded.eligibility_reasons,
+                           score=excluded.score,
+                           score_breakdown=excluded.score_breakdown,
+                           score_reasons=excluded.score_reasons,
+                           last_evaluated_at=excluded.last_evaluated_at""",
+                    (
+                        opp["id"], pid, run_id,
+                        opp["content_hash"], prof_ver,
+                        elig.result, json.dumps(elig.reasons),
+                        sc.value if sc else None,
+                        json.dumps(sc.breakdown if sc else {}),
+                        json.dumps(sc.reasons if sc else []),
+                        ts,
+                    ),
+                )
+                for r_code, r_detail in elig.review_reasons:
+                    _queue_review_item(conn, opp["id"], run_id, r_code, r_detail)
+            evaluated_c += 1
+
+    _audit(
+        conn, run_id, seq := seq + 1, type="stage_end", stage="match",
+        result_summary=f"evaluated={evaluated_c} unchanged={unchanged_c}",
+    )
+    return seq
+
+
+def _run_rank_stage(
+    conn: sqlite3.Connection,
+    run_id: int,
+    seq: int,
+    result: RunResult,
+    budget: Budget,
+) -> int:
+    with conn:
+        conn.execute("UPDATE runs SET stage='rank' WHERE id=?", (run_id,))
+    _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="rank")
+
+    profiles = [r["id"] for r in conn.execute("SELECT id FROM profile ORDER BY id").fetchall()]
+    ranked_total = 0
+
+    for pid in profiles:
+        if _kill_switch_active(conn):
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="rank")
+            break
+        if budget.stop_reason:
+            result.stop_reason = budget.stop_reason
+            break
+
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT m.opportunity_id, m.eligibility, m.score,
+                          o.deadline, o.first_seen_at, o.group_key
+                   FROM matches m
+                   JOIN opportunities o ON o.id = m.opportunity_id
+                   WHERE m.profile_id = ? AND o.removed_at IS NULL AND o.status != 'expired'""",
+                (pid,),
+            ).fetchall()
+        ]
+        positions = rank_profile_matches(rows)
+        with conn:
+            conn.execute("UPDATE matches SET ranked_position=NULL WHERE profile_id=?", (pid,))
+            for oid, pos in positions.items():
+                conn.execute(
+                    "UPDATE matches SET ranked_position=? WHERE opportunity_id=? AND profile_id=?",
+                    (pos, oid, pid),
+                )
+        ranked_total += len(positions)
+
+    _audit(
+        conn, run_id, seq := seq + 1, type="stage_end", stage="rank",
+        result_summary=f"ranked={ranked_total}",
+    )
+    return seq
+
+
+def _run_decide_stage(
+    conn: sqlite3.Connection,
+    run_id: int,
+    seq: int,
+    result: RunResult,
+    budget: Budget,
+) -> int:
+    with conn:
+        conn.execute("UPDATE runs SET stage='decide' WHERE id=?", (run_id,))
+    _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="decide")
+
+    notify_threshold = float(_setting(conn, "notify_threshold", "0.55"))
+    max_notify = int(_setting(conn, "max_notify_per_run", "10"))
+    profiles = [dict(r) for r in conn.execute("SELECT * FROM profile ORDER BY id").fetchall()]
+    counts = {"notify": 0, "queue": 0, "skip": 0, "backed_off": 0}
+
+    for prof in profiles:
+        if _kill_switch_active(conn):
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="decide")
+            break
+        if budget.stop_reason:
+            result.stop_reason = budget.stop_reason
+            break
+
+        pid = prof["id"]
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT m.*, o.status AS opp_status, o.group_key AS opp_group_key,
+                          o.content_hash AS opp_content_hash
+                   FROM matches m
+                   JOIN opportunities o ON o.id = m.opportunity_id
+                   WHERE m.profile_id = ? AND o.removed_at IS NULL AND o.status != 'expired'
+                   ORDER BY (m.ranked_position IS NULL) ASC, m.ranked_position ASC, m.id ASC""",
+                (pid,),
+            ).fetchall()
+        ]
+        notified_so_far = 0
+        for m in rows:
+            opp = {
+                "id": m["opportunity_id"],
+                "status": m["opp_status"],
+                "group_key": m["opp_group_key"],
+                "content_hash": m["opp_content_hash"],
+            }
+            changed_fields: list[str] = []
+            if m.get("first_notified_at"):
+                chg_rows = conn.execute(
+                    "SELECT field FROM opportunity_changes WHERE opportunity_id=? AND changed_at > ?",
+                    (m["opportunity_id"], m["first_notified_at"]),
+                ).fetchall()
+                changed_fields = [c["field"] for c in chg_rows]
+
+            dec, reason = decide(
+                m, opp, prof,
+                notify_threshold=notify_threshold,
+                max_notify_per_run=max_notify,
+                notified_so_far=notified_so_far,
+                changed_fields=changed_fields,
+            )
+            if dec == "notify":
+                notified_so_far += 1
+            counts[dec] = counts.get(dec, 0) + 1
+
+            with conn:
+                conn.execute(
+                    "UPDATE matches SET decision=?, decision_reason=?, last_run_id=? WHERE id=?",
+                    (dec, reason, run_id, m["id"]),
+                )
+            _audit(
+                conn, run_id, seq := seq + 1, type="decision", stage="decide",
+                opportunity_id=m["opportunity_id"], decision=dec, reason=reason,
+            )
+
+    _audit(
+        conn, run_id, seq := seq + 1, type="stage_end", stage="decide",
+        result_summary=(
+            f"notify={counts['notify']} queue={counts['queue']} "
+            f"skip={counts['skip']} backed_off={counts['backed_off']}"
+        ),
+    )
+    return seq
+
+
+def _rel_inbox_path(file_path: Path) -> str:
+    try:
+        return file_path.resolve().relative_to(_REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(file_path)
+
+
+def _run_act_stage(
+    conn: sqlite3.Connection,
+    run_id: int,
+    seq: int,
+    result: RunResult,
+    budget: Budget,
+    cov_summary: dict[str, Any],
+) -> int:
+    with conn:
+        conn.execute("UPDATE runs SET stage='act' WHERE id=?", (run_id,))
+    _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="act")
+
+    inbox_cfg = os.environ.get("SANDBOX_INBOX") or _setting(conn, "sandbox_inbox") or "outbox"
+    inbox = resolve_path(inbox_cfg)
+    inbox.mkdir(parents=True, exist_ok=True)
+
+    run_row = dict(conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+    profiles = [dict(r) for r in conn.execute("SELECT * FROM profile ORDER BY id").fetchall()]
+    ts = now_iso()
+    sent_now = dt.datetime.now(dt.timezone.utc)
+    actions_sent = actions_failed = 0
+
+    for prof in profiles:
+        if _kill_switch_active(conn):
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="act")
+            break
+        if budget.stop_reason:
+            result.stop_reason = budget.stop_reason
+            break
+
+        pid = prof["id"]
+        notify_rows = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT m.id AS match_id, m.score, m.score_reasons, m.first_notified_at,
+                          o.id AS opp_id, o.canonical_key, o.title, o.company,
+                          o.location_raw, o.seniority, o.deadline, o.deadline_kind,
+                          o.deadline_evidence, o.apply_url, o.flags, o.last_changed_at
+                   FROM matches m
+                   JOIN opportunities o ON o.id = m.opportunity_id
+                   WHERE m.profile_id = ? AND m.decision = 'notify'
+                   ORDER BY (m.ranked_position IS NULL) ASC, m.ranked_position ASC""",
+                (pid,),
+            ).fetchall()
+        ]
+        if not notify_rows:
+            continue
+
+        review_cnt = conn.execute(
+            "SELECT COUNT(*) FROM matches WHERE profile_id=? AND decision='queue'", (pid,)
+        ).fetchone()[0]
+
+        digest_items = []
+        for nr in notify_rows:
+            try:
+                reasons = json.loads(nr["score_reasons"] or "[]")
+            except Exception:
+                reasons = []
+            try:
+                flags = json.loads(nr["flags"] or "[]")
+            except Exception:
+                flags = []
+            digest_items.append({
+                "title": nr["title"],
+                "company": nr["company"],
+                "location_raw": nr["location_raw"],
+                "seniority": nr["seniority"],
+                "score": nr["score"],
+                "reasons": reasons,
+                "deadline": nr["deadline"],
+                "deadline_evidence": nr["deadline_evidence"],
+                "apply_url": nr["apply_url"],
+                "flags": flags,
+                "is_new": nr["first_notified_at"] is None,
+                "is_changed": nr["first_notified_at"] is not None,
+            })
+
+        html_file = inbox / f"digest_{run_id}_{pid}.html"
+        txt_file = inbox / f"digest_{run_id}_{pid}.txt"
+        rel_html = _rel_inbox_path(html_file)
+        try:
+            digest = render_digest(
+                digest_items,
+                profile_label=prof["label"],
+                run=run_row,
+                review_count=review_cnt,
+                coverage=cov_summary,
+            )
+            html_file.write_text(digest.html, encoding="utf-8")
+            txt_file.write_text(digest.text, encoding="utf-8")
+            with conn:
+                conn.execute(
+                    """INSERT OR IGNORE INTO actions
+                           (run_id, type, target, payload_ref, status, profile_id, sent_at)
+                       VALUES (?, 'digest', ?, ?, 'sent', ?, ?)""",
+                    (run_id, rel_html, rel_html, pid, ts),
+                )
+                for nr in notify_rows:
+                    conn.execute(
+                        "UPDATE matches SET first_notified_at=? WHERE id=?",
+                        (ts, nr["match_id"]),
+                    )
+            actions_sent += 1
+        except Exception as exc:
+            actions_failed += 1
+            with conn:
+                conn.execute(
+                    """INSERT OR IGNORE INTO actions
+                           (run_id, type, target, payload_ref, status, error, profile_id)
+                       VALUES (?, 'digest', ?, ?, 'failed', ?, ?)""",
+                    (run_id, rel_html, rel_html, str(exc)[:500], pid),
+                )
+            _audit(conn, run_id, seq := seq + 1, type="error", stage="act", error=str(exc))
+
+        # Write .ics for notify items with a fixed future deadline
+        for nr in notify_rows:
+            if not nr["deadline"] or nr["deadline_kind"] != "fixed":
+                _audit(
+                    conn, run_id, seq := seq + 1, type="action", stage="act",
+                    tool="write_ics", opportunity_id=nr["opp_id"],
+                    decision="skip", reason="no fixed deadline",
+                )
+                continue
+            try:
+                dl_date = dt.date.fromisoformat(str(nr["deadline"])[:10])
+                if dl_date < sent_now.date():
+                    _audit(
+                        conn, run_id, seq := seq + 1, type="action", stage="act",
+                        tool="write_ics", opportunity_id=nr["opp_id"],
+                        decision="skip", reason="deadline in past",
+                    )
+                    continue
+                ics_text = build_ics(
+                    uid_key=f"{nr['canonical_key']}-{pid}",
+                    title=nr["title"],
+                    company=nr["company"],
+                    deadline=dl_date,
+                    apply_url=nr["apply_url"],
+                    evidence=nr["deadline_evidence"],
+                    profile_label=prof["label"],
+                    now=sent_now,
+                )
+                ics_file = inbox / f"ics_{run_id}_{pid}_{nr['opp_id']}.ics"
+                ics_file.write_text(ics_text, encoding="utf-8", newline="")
+                rel_ics = _rel_inbox_path(ics_file)
+                with conn:
+                    existing_ics = conn.execute(
+                        "SELECT id FROM actions WHERE opportunity_id=? AND profile_id=? AND type='ics'",
+                        (nr["opp_id"], pid),
+                    ).fetchone()
+                    if existing_ics:
+                        conn.execute(
+                            """UPDATE actions
+                               SET run_id=?, target=?, payload_ref=?, status='sent', error=NULL, sent_at=?
+                               WHERE id=?""",
+                            (run_id, rel_ics, rel_ics, ts, existing_ics["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """INSERT INTO actions
+                                   (run_id, type, target, payload_ref, status, opportunity_id, profile_id, sent_at)
+                               VALUES (?, 'ics', ?, ?, 'sent', ?, ?, ?)""",
+                            (run_id, rel_ics, rel_ics, nr["opp_id"], pid, ts),
+                        )
+                actions_sent += 1
+            except Exception as exc:
+                actions_failed += 1
+                ics_rel = f"outbox/ics_{run_id}_{pid}_{nr['opp_id']}.ics"
+                with conn:
+                    existing_ics = conn.execute(
+                        "SELECT id FROM actions WHERE opportunity_id=? AND profile_id=? AND type='ics'",
+                        (nr["opp_id"], pid),
+                    ).fetchone()
+                    if existing_ics:
+                        conn.execute(
+                            "UPDATE actions SET run_id=?, status='failed', error=? WHERE id=?",
+                            (run_id, str(exc)[:500], existing_ics["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """INSERT INTO actions
+                                   (run_id, type, target, payload_ref, status, error, opportunity_id, profile_id)
+                               VALUES (?, 'ics', ?, ?, 'failed', ?, ?, ?)""",
+                            (run_id, ics_rel, ics_rel, str(exc)[:500], nr["opp_id"], pid),
+                        )
+                _audit(conn, run_id, seq := seq + 1, type="error", stage="act",
+                       opportunity_id=nr["opp_id"], error=str(exc))
+
+    _audit(
+        conn, run_id, seq := seq + 1, type="stage_end", stage="act",
+        result_summary=f"sent={actions_sent} failed={actions_failed}",
+    )
+    return seq
+
+
+def _compute_coverage_stats(conn: sqlite3.Connection) -> tuple[int, dict[str, int]]:
+    rows = conn.execute(
+        "SELECT canonical_key, group_key, countries_json, remote_ok FROM opportunities WHERE removed_at IS NULL AND status != 'expired'"
+    ).fetchall()
+    groups: set[str] = set()
+    by_region: dict[str, int] = {}
+    for r in rows:
+        groups.add(r["group_key"] or r["canonical_key"])
+        try:
+            countries = json.loads(r["countries_json"] or "[]")
+        except Exception:
+            countries = []
+        if countries:
+            for c in countries:
+                key = str(c).upper()
+                by_region[key] = by_region.get(key, 0) + 1
+        elif r["remote_ok"]:
+            by_region["REMOTE"] = by_region.get("REMOTE", 0) + 1
+        else:
+            by_region["OTHER"] = by_region.get("OTHER", 0) + 1
+    return len(groups), by_region
+
+
+def _write_coverage_profiles(conn: sqlite3.Connection, run_id: int) -> None:
+    profiles = conn.execute("SELECT id FROM profile").fetchall()
+    intents = {
+        r["profile_id"]: r["seniority_json"]
+        for r in conn.execute("SELECT profile_id, seniority_json FROM search_intent").fetchall()
+    }
+    opps = conn.execute(
+        "SELECT seniority FROM opportunities WHERE removed_at IS NULL AND status != 'expired'"
+    ).fetchall()
+    for p in profiles:
+        pid = p["id"]
+        try:
+            want_sens = {s.lower() for s in json.loads(intents.get(pid) or "[]")}
+        except Exception:
+            want_sens = set()
+        after_sen = sum(
+            1 for o in opps
+            if not want_sens or (o["seniority"] or "unknown").lower() in want_sens
+        )
+        after_elig = conn.execute(
+            "SELECT COUNT(*) FROM matches WHERE profile_id=? AND eligibility='pass'", (pid,)
+        ).fetchone()[0]
+        notify_cnt = conn.execute(
+            "SELECT COUNT(*) FROM matches WHERE profile_id=? AND decision='notify'", (pid,)
+        ).fetchone()[0]
+        review_cnt = conn.execute(
+            "SELECT COUNT(*) FROM matches WHERE profile_id=? AND decision='queue'", (pid,)
+        ).fetchone()[0]
+        conn.execute(
+            """INSERT OR REPLACE INTO coverage_profile
+                   (run_id, profile_id, after_seniority, after_eligibility, notify_count, review_count)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (run_id, pid, after_sen, after_elig, notify_cnt, review_cnt),
+        )
 
 
 def _mark_stale_runs_failed(conn: sqlite3.Connection) -> None:
@@ -779,11 +1431,28 @@ def execute_run(
             if budget.stop_reason and not result.stop_reason:
                 result.stop_reason = budget.stop_reason
 
-        # --- MATCH (stub) ---
-        with conn:
-            conn.execute("UPDATE runs SET stage='match' WHERE id=?", (run_id,))
-        _audit(conn, run_id, seq := seq + 1, stage="match",
-               result_summary="match stage stub – not yet implemented")
+        # ------------------------------------------------------------------
+        # STAGES: VERIFY -> MATCH -> RANK -> DECIDE -> ACT
+        # ------------------------------------------------------------------
+        today = dt.datetime.now(dt.timezone.utc).date()
+
+        if not result.stop_reason:
+            seq = _run_verify_stage(conn, run_id, seq, result, budget, today=today)
+        if not result.stop_reason:
+            seq = _run_match_stage(conn, run_id, seq, result, budget, today=today)
+        if not result.stop_reason:
+            seq = _run_rank_stage(conn, run_id, seq, result, budget)
+        if not result.stop_reason:
+            seq = _run_decide_stage(conn, run_id, seq, result, budget)
+
+        after_dedup_count, by_region_map = _compute_coverage_stats(conn)
+        if not result.stop_reason:
+            cov_for_digest = {
+                "sources_checked": result.sources_checked,
+                "listings_found": result.listings_found,
+                "after_dedup": after_dedup_count,
+            }
+            seq = _run_act_stage(conn, run_id, seq, result, budget, cov_for_digest)
 
         final_state = "stopped" if result.stop_reason else "done"
         result.state = final_state
@@ -798,6 +1467,7 @@ def execute_run(
     finally:
         ts = now_iso()
         try:
+            after_dedup_count, by_region_map = _compute_coverage_stats(conn)
             with conn:
                 conn.execute(
                     """UPDATE runs
@@ -808,20 +1478,21 @@ def execute_run(
                      budget.used_requests, budget.used_tokens, budget.used_usd, run_id),
                 )
                 not_cov = (
-                    f"Fetched {result.listings_found} listings, "
-                    f"identified {len(candidate_list)} prefilter candidates, "
-                    f"extracted {extracted_count}."
+                    "Only public ATS boards and the configured sources; "
+                    "no LinkedIn/Naukri/Indeed; no login-gated pages."
                 )
                 conn.execute(
                     """INSERT OR REPLACE INTO coverage
                            (run_id, sources_checked, sources_skipped, sources_failed,
-                            listings_found, listings_unchanged, after_dedup, not_covered_note)
-                       VALUES (?,?,?,?,?,?,?,?)""",
+                            listings_found, listings_unchanged, after_dedup,
+                            by_region_json, not_covered_note)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
                     (run_id, result.sources_checked, result.sources_skipped,
                      result.sources_failed, result.listings_found,
                      result.listings_unchanged,
-                     extracted_count, not_cov),
+                     after_dedup_count, json.dumps(by_region_map), not_cov),
                 )
+                _write_coverage_profiles(conn, run_id)
                 conn.execute(
                     "UPDATE daemon_status SET current_run_id=NULL WHERE id=1"
                 )
