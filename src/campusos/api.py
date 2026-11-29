@@ -244,6 +244,39 @@ def _put(pattern: str):
 # GET handlers
 # ---------------------------------------------------------------------------
 
+def _build_budget_obj(conn: sqlite3.Connection, run_row: dict[str, Any] | None) -> dict[str, Any]:
+    raw_caps = _parse_json_val(run_row.get("budget_json")) if run_row else None
+    if not isinstance(raw_caps, dict) or not raw_caps:
+        settings_map = {
+            r["key"]: r["value"]
+            for r in _rows(conn, "SELECT key, value FROM settings")
+        }
+        raw_caps = {
+            "max_requests": int(settings_map.get("max_requests_per_run", 200)),
+            "max_detail_fetches": int(settings_map.get("max_detail_fetches_per_run", 60)),
+            "max_seconds": float(settings_map.get("max_seconds_per_run", 300)),
+            "max_tokens": int(settings_map.get("max_tokens_per_run", 50000)),
+            "max_usd": float(settings_map.get("max_usd_per_run", 0.50)),
+        }
+
+    caps = dict(raw_caps)
+    for old_key, new_key in (
+        ("max_requests", "requests"),
+        ("max_tokens", "tokens"),
+        ("max_usd", "usd"),
+        ("max_seconds", "seconds"),
+    ):
+        if new_key not in caps and old_key in caps:
+            caps[new_key] = caps[old_key]
+
+    return {
+        "used_requests": run_row.get("used_requests", 0) if run_row else 0,
+        "used_tokens": run_row.get("used_tokens", 0) if run_row else 0,
+        "used_usd": run_row.get("used_usd", 0.0) if run_row else 0.0,
+        "caps": caps,
+    }
+
+
 @_get(r"^/status$")
 def h_status(conn: sqlite3.Connection, _m, _p):
     daemon_row = _one(conn, "SELECT * FROM daemon_status WHERE id=1") or {}
@@ -284,31 +317,7 @@ def h_status(conn: sqlite3.Connection, _m, _p):
         else None
     )
 
-    if latest_row:
-        caps = _parse_json_val(latest_row.get("budget_json")) or {}
-        budget = {
-            "used_requests": latest_row.get("used_requests", 0),
-            "used_tokens": latest_row.get("used_tokens", 0),
-            "used_usd": latest_row.get("used_usd", 0.0),
-            "caps": caps,
-        }
-    else:
-        settings_map = {
-            r["key"]: r["value"]
-            for r in _rows(conn, "SELECT key, value FROM settings")
-        }
-        budget = {
-            "used_requests": 0,
-            "used_tokens": 0,
-            "used_usd": 0.0,
-            "caps": {
-                "max_requests": int(settings_map.get("max_requests_per_run", 200)),
-                "max_detail_fetches": int(settings_map.get("max_detail_fetches_per_run", 60)),
-                "max_seconds": float(settings_map.get("max_seconds_per_run", 300)),
-                "max_tokens": int(settings_map.get("max_tokens_per_run", 50000)),
-                "max_usd": float(settings_map.get("max_usd_per_run", 0.50)),
-            },
-        }
+    budget = _build_budget_obj(conn, latest_row)
 
     return {
         "daemon": daemon_obj,
@@ -342,6 +351,7 @@ def h_run_detail(conn: sqlite3.Connection, m, _p):
     events = _rows(conn, "SELECT * FROM events WHERE run_id=? ORDER BY seq LIMIT 200", (run_id,))
     return {
         "run": run,
+        "budget": _build_budget_obj(conn, run),
         "coverage": cov,
         "coverage_profile": cov_prof,
         "events": events,

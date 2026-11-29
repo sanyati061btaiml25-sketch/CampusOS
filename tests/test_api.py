@@ -241,6 +241,57 @@ def test_status_kill_switch_true_when_file_exists(srv, tmp_path):
         kill_path.unlink(missing_ok=True)
 
 
+def test_status_and_run_detail_budget_caps_with_run(srv):
+    base, db_path = srv
+    conn = connect(db_path)
+    with conn:
+        run_id = conn.execute(
+            """INSERT INTO runs (trigger, state, stage, mode, budget_json, used_requests, used_tokens, used_usd)
+               VALUES ('manual', 'done', 'done', 'mock', ?, 3, 1200, 0.02)""",
+            (json.dumps({
+                "max_requests": 150,
+                "max_tokens": 40000,
+                "max_usd": 0.75,
+                "max_seconds": 180.0,
+            }),),
+        ).lastrowid
+    conn.close()
+
+    status, data = _get(f"{base}/api/status")
+    assert status == 200
+    caps = data["budget"]["caps"]
+    for key in ("requests", "tokens", "usd", "seconds", "max_requests", "max_tokens", "max_usd", "max_seconds"):
+        assert key in caps
+    assert caps["requests"] == 150
+    assert caps["tokens"] == 40000
+    assert caps["usd"] == 0.75
+    assert caps["seconds"] == 180.0
+
+    status_r, run_data = _get(f"{base}/api/runs/{run_id}")
+    assert status_r == 200
+    run_caps = run_data["budget"]["caps"]
+    for key in ("requests", "tokens", "usd", "seconds", "max_requests", "max_tokens", "max_usd", "max_seconds"):
+        assert key in run_caps
+    assert run_caps["requests"] == 150
+    assert run_caps["tokens"] == 40000
+    assert run_caps["usd"] == 0.75
+    assert run_caps["seconds"] == 180.0
+
+
+def test_status_budget_caps_without_run(empty_srv):
+    base, _ = empty_srv
+    status, data = _get(f"{base}/api/status")
+    assert status == 200
+    assert data["latest_run"] is None
+    caps = data["budget"]["caps"]
+    for key in ("requests", "tokens", "usd", "seconds", "max_requests", "max_tokens", "max_usd", "max_seconds"):
+        assert key in caps
+    assert caps["requests"] == caps["max_requests"]
+    assert caps["tokens"] == caps["max_tokens"]
+    assert caps["usd"] == caps["max_usd"]
+    assert caps["seconds"] == caps["max_seconds"]
+
+
 # ---------------------------------------------------------------------------
 # 4. POST /api/kill-switch
 # ---------------------------------------------------------------------------
