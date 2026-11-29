@@ -1,6 +1,7 @@
 # Dependencies & build output
 node_modules/
 dist/
+*.tsbuildinfo
 
 # Secrets & environment files (NEVER commit .env to Git!)
 .env
