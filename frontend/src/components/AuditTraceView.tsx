@@ -112,13 +112,13 @@ export const AuditTraceView: React.FC<Props> = ({
           <div className="fact-box">
             <div className="fact-label">Token Budget</div>
             <div className="fact-val mono">
-              {telemetry.tokensUsed.toLocaleString()} / {telemetry.tokensLimit.toLocaleString()}
+              {(telemetry.tokensUsed ?? 0).toLocaleString()} / {(telemetry.tokensLimit ?? 0).toLocaleString()}
             </div>
           </div>
           <div className="fact-box">
             <div className="fact-label">Spend &amp; Time Cap</div>
             <div className="fact-val mono">
-              ${telemetry.estimatedCostUsd.toFixed(3)} / ${telemetry.costLimitUsd.toFixed(2)} · {telemetry.elapsedSeconds}s/{telemetry.timeLimitSeconds}s
+              ${(telemetry.estimatedCostUsd ?? 0).toFixed(3)} / ${(telemetry.costLimitUsd ?? 0).toFixed(2)} · {telemetry.elapsedSeconds ?? 0}s/{telemetry.timeLimitSeconds ?? 0}s
             </div>
           </div>
           <div className="fact-box">
