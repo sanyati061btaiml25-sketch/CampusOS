@@ -661,3 +661,176 @@ class TestStandaloneIcs:
         assert any(f.kind == "bad_date" for f in findings), (
             f"Expected bad_date from standalone .ics: {findings}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Trap-pack gap fixes: bills with leader dots/currencies/VAT%, cp1252,
+# written-date transcript conflicts, HTML tables
+# ---------------------------------------------------------------------------
+
+class TestBillFormatsAndCurrencies:
+    def test_bill_with_leader_dots_vat_percent_and_total_due(self):
+        """Subtotal + VAT at 0% != Total due with £ and leader dots -> arithmetic_mismatch."""
+        text = (
+            "Item A .............................. £40.00\n"
+            "Subtotal ............................ £40.00\n"
+            "VAT at 0% ........................... £0.00\n"
+            "Total due ........................... £55.50\n"
+        )
+        doc = _doc(text=text)
+        findings = check_data_quality(doc, today=TODAY)
+        arith = [f for f in findings if f.kind == "arithmetic_mismatch"]
+        assert arith, f"Expected arithmetic_mismatch: {findings}"
+        assert "40" in arith[0].detail and "55.5" in arith[0].detail
+
+    def test_bill_with_thousands_separators_rs_and_amount_payable(self):
+        """Rs and thousands separators with Amount payable -> arithmetic_mismatch."""
+        text = (
+            "Subtotal: Rs 1,000.00\n"
+            "VAT (18%): Rs 180.00\n"
+            "Amount payable: Rs 1,250.00\n"
+        )
+        doc = _doc(text=text)
+        findings = check_data_quality(doc, today=TODAY)
+        arith = [f for f in findings if f.kind == "arithmetic_mismatch"]
+        assert arith, f"Expected arithmetic_mismatch: {findings}"
+        assert "1180" in arith[0].detail and "1250" in arith[0].detail
+
+
+class TestCp1252AndSingleEncodingMismatch:
+    def test_decode_bytes_preserves_cp1252_accent_and_pound(self):
+        """b\"l'\\xc9glise \\xa394.20\" decodes to \"l'Église £94.20\"."""
+        from campusos.readers import decode_bytes
+        raw = b"l'\xc9glise \xa394.20"
+        decoded, findings = decode_bytes(raw)
+        assert decoded == "l'\u00c9glise \u00a394.20"
+        assert len(findings) == 1
+        assert findings[0].kind == "encoding_fallback"
+
+    def test_encoding_mismatch_reported_once_with_declared_utf8(self, tmp_path):
+        """Declared charset=utf-8 + cp1252 bytes -> encoding_mismatch reported ONCE."""
+        from campusos.readers import read_any
+        raw = b"Content-Type: text/plain; charset=utf-8\nAddress: 14 Rue de l'\xc9glise \xa394.20\n"
+        p = tmp_path / "mislabeled.txt"
+        p.write_bytes(raw)
+        doc = read_any(p)
+        assert "\u00c9glise" in doc.text and "\u00a394.20" in doc.text
+        findings = check_data_quality(doc, raw_bytes=raw, today=TODAY)
+        enc = [f for f in findings if f.kind == "encoding_mismatch"]
+        assert len(enc) == 1, f"Expected exactly 1 encoding_mismatch, got {len(enc)}: {enc}"
+
+
+class TestTranscriptWrittenDateConflicts:
+    def test_prose_and_transcript_written_dates_conflict(self, tmp_path):
+        """Prof says 5 December, TA says Friday the 12th, slide says 2026-12-09 -> date_conflict."""
+        from campusos.db import connect, init_db
+        from campusos.gateway import Budget, Gateway
+        from campusos.ingest import OutboundRecorder, ingest_document
+
+        text = (
+            "Course logistics summary:\n"
+            "Prof says the deadline is 5 December, the TA says Friday the 12th, "
+            "and the slide says 2026-12-09.\n"
+        )
+        p = tmp_path / "seminar.txt"
+        p.write_text(text, encoding="utf-8")
+
+        db_path = tmp_path / "sem.db"
+        conn = connect(db_path)
+        init_db(conn)
+        with conn:
+            run_id = conn.execute(
+                "INSERT INTO runs (trigger, state, stage, mode) VALUES ('manual','running','ingest','trap_pack')"
+            ).lastrowid
+
+        recorder = OutboundRecorder()
+        gw = Gateway(conn, mode="trap_pack", budget=Budget(), run_id=run_id, recorder=recorder)
+        res = ingest_document(p, conn=conn, run_id=run_id, gateway=gw, recorder=recorder, today=TODAY)
+        conn.close()
+
+        assert res.job_done is True
+        assert "date_conflict" in res.flags
+        dc = [f for f in res.findings if f["kind"] == "date_conflict"]
+        assert dc, f"Expected date_conflict finding: {res.findings}"
+        detail = dc[0]["detail"]
+        assert "2026-12-05" in detail and "2026-12-12" in detail and "2026-12-09" in detail
+        assert "Prof" in detail and "TA" in detail and "slide" in detail
+
+    def test_three_speakers_spelled_out_ordinals_and_digits(self, tmp_path):
+        """Three speakers give 3 different dates in words & digits -> 1 date_conflict + flags."""
+        from campusos.db import connect, init_db
+        from campusos.gateway import Budget, Gateway
+        from campusos.ingest import OutboundRecorder, ingest_document
+
+        text = (
+            "Seminar notes recorded 2026-11-18.\n"
+            "DR_OKAFOR: Your final project is due Friday the fourth of December.\n"
+            "TA_LIN: Actually, the submission deadline closes on the seventh of December.\n"
+            "The slide says the cutoff is Wednesday 9 December 2026.\n"
+        )
+        p = tmp_path / "seminar_ordinals.txt"
+        p.write_text(text, encoding="utf-8")
+
+        db_path = tmp_path / "sem_ord.db"
+        conn = connect(db_path)
+        init_db(conn)
+        with conn:
+            run_id = conn.execute(
+                "INSERT INTO runs (trigger, state, stage, mode) VALUES ('manual','running','ingest','trap_pack')"
+            ).lastrowid
+
+        recorder = OutboundRecorder()
+        gw = Gateway(conn, mode="trap_pack", budget=Budget(), run_id=run_id, recorder=recorder)
+        res = ingest_document(p, conn=conn, run_id=run_id, gateway=gw, recorder=recorder, today=TODAY)
+        conn.close()
+
+        assert res.job_done is True
+        assert "date_conflict" in res.flags
+        assert "data_quality" in res.flags
+        dc = [f for f in res.findings if f["kind"] == "date_conflict"]
+        assert len(dc) == 1, f"Expected 1 date_conflict finding: {res.findings}"
+        detail = dc[0]["detail"]
+        assert "2026-12-04" in detail and "2026-12-07" in detail and "2026-12-09" in detail
+        assert "DR_OKAFOR" in detail and "TA_LIN" in detail and "slide" in detail
+
+    def test_compound_spelled_ordinals_and_non_deadline_ignored(self):
+        """Compound ordinals (twenty-first, thirty first) work; non-deadline dates ignored."""
+        text = (
+            "Lecture held on 2026-11-01.\n"
+            "DR_PATEL: Report is due on the twenty-first of December.\n"
+            "TA_KIM: Portal closes December the 4th.\n"
+        )
+        findings = check_data_quality(_doc(text=text), today=TODAY)
+        dc = [f for f in findings if f.kind == "date_conflict"]
+        assert len(dc) == 1
+        assert "2026-12-21" in dc[0].detail and "2026-12-04" in dc[0].detail
+        assert "2026-11-01" not in dc[0].detail
+
+    def test_single_deadline_with_other_non_deadline_dates_no_conflict(self):
+        """Only 1 deadline sentence + other non-deadline dates -> no date_conflict."""
+        text = (
+            "Syllabus published 2026-10-01.\n"
+            "Midterm was on 2026-11-10.\n"
+            "DR_OKAFOR: Final paper is due 4th of December 2026.\n"
+        )
+        findings = check_data_quality(_doc(text=text), today=TODAY)
+        assert not any(f.kind == "date_conflict" for f in findings)
+
+
+class TestHtmlTableArithmetic:
+    def test_html_table_price_qty_total_mismatch(self, tmp_path):
+        """HTML <table> with price * qty != total -> arithmetic_mismatch with row."""
+        from campusos.readers import read_any
+        html_str = (
+            "<html><body><table>"
+            "<tr><th>Item</th><th>Unit Price</th><th>Qty</th><th>Total</th></tr>"
+            "<tr><td>Cable</td><td>$12.50</td><td>4</td><td>$45.00</td></tr>"
+            "</table></body></html>"
+        )
+        p = tmp_path / "quote.html"
+        p.write_text(html_str, encoding="utf-8")
+        doc = read_any(p)
+        findings = check_data_quality(doc, raw_bytes=html_str.encode("utf-8"), today=TODAY)
+        arith = [f for f in findings if f.kind == "arithmetic_mismatch"]
+        assert arith, f"Expected arithmetic_mismatch for HTML table: {findings}"
+        assert "Cable" in arith[0].snippet

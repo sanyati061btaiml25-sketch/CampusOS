@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import email
+import html.parser
 import json
 import re
 from typing import Any
@@ -23,6 +24,7 @@ _CHARSET_RE = re.compile(
 
 _DEADLINE_KW_RE = re.compile(
     r"\b(?:listed\s+deadline|final\s+date|last\s+date|apply\s+before|apply\s+by|"
+    r"submit\s+by|submission(?:\s+deadline|\s+date)?|due\s+(?:date|by|on)|"
     r"round\s+\d+\s+closes|deadline|closes|close|cutoff|due)\b",
     re.IGNORECASE,
 )
@@ -30,6 +32,56 @@ _DEADLINE_KW_RE = re.compile(
 _MONTH_RE = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
     r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+
+_MONTH_NUM: dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+def _build_ordinal_words() -> dict[str, int]:
+    ones = {
+        "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+        "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+        "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14,
+        "fifteenth": 15, "sixteenth": 16, "seventeenth": 17, "eighteenth": 18,
+        "nineteenth": 19, "twentieth": 20, "thirtieth": 30,
+    }
+    for prefix, base in (("twenty", 20), ("thirty", 30)):
+        for word, val in (
+            ("first", 1), ("second", 2), ("third", 3), ("fourth", 4),
+            ("fifth", 5), ("sixth", 6), ("seventh", 7), ("eighth", 8), ("ninth", 9),
+        ):
+            if base + val <= 31:
+                ones[f"{prefix}-{word}"] = base + val
+                ones[f"{prefix} {word}"] = base + val
+    return ones
+
+
+_ORDINAL_WORDS: dict[str, int] = _build_ordinal_words()
+_ORDINAL_WORD_RE_PART = (
+    "(?:"
+    + "|".join(
+        re.escape(k).replace(r"\ ", r"[-\s]+")
+        for k in sorted(_ORDINAL_WORDS.keys(), key=len, reverse=True)
+        if " " not in k or "-" not in k
+    )
+    + ")"
+)
+_DAY_TOKEN_RE_PART = rf"(?:{_ORDINAL_WORD_RE_PART}|\d{{1,2}}(?:st|nd|rd|th)?)"
+_WEEKDAY_OPT_RE_PART = (
+    r"(?:(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|"
+    r"Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?),?\s+)?"
 )
 
 _DATE_EXPR_RE = re.compile(
@@ -40,6 +92,25 @@ _DATE_EXPR_RE = re.compile(
     r"|" + _MONTH_RE + r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
     r")",
     re.IGNORECASE,
+)
+
+_WRITTEN_DAY_MONTH_RE = re.compile(
+    rf"\b{_WEEKDAY_OPT_RE_PART}(?:the\s+)?(?P<day>{_DAY_TOKEN_RE_PART})\s+(?:of\s+)?(?P<month>{_MONTH_RE})(?:,?\s+(?P<year>\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+
+_WRITTEN_MONTH_DAY_RE = re.compile(
+    rf"\b{_WEEKDAY_OPT_RE_PART}(?P<month>{_MONTH_RE})\s+(?:the\s+)?(?P<day>{_DAY_TOKEN_RE_PART})(?:,?\s+(?P<year>\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+
+_ORDINAL_DAY_RE = re.compile(
+    rf"\b(?:(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?),?\s+(?:the\s+)?|the\s+)(?P<day>{_ORDINAL_WORD_RE_PART}|\d{{1,2}}(?:st|nd|rd|th))\b",
+    re.IGNORECASE,
+)
+
+_LINE_SPEAKER_RE = re.compile(
+    r"^(?:\[[^\]]{1,24}\]\s*)?([A-Za-z][A-Za-z0-9_.\- ]{1,30}):\s*"
 )
 
 _ISO_DATE_LIKE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
@@ -111,11 +182,28 @@ _ICAL_PROP_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-_SUBTOTAL_RE = re.compile(r"\bsubtotal\s*[:\-]?\s*[$€£₹]?\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
-_VAT_RE = re.compile(r"\b(?:vat|tax|gst)\b[^0-9\n]{0,20}[$€£₹]?\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
-_TOTAL_RE = re.compile(r"\b(?:grand\s+)?total\s*[:\-]?\s*[$€£₹]?\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
+_CURR_PREFIX = r"(?:(?:Rs\.?|INR|USD|EUR|GBP)\s*|[$€£₹]\s*)"
+_AMT_PAT = r"([0-9][0-9,]*(?:\.\d+)?)"
+
+_SUBTOTAL_LINE_RE = re.compile(
+    rf"^\s*subtotal\b[^\r\n]*?{_CURR_PREFIX}?{_AMT_PAT}\s*$",
+    re.IGNORECASE,
+)
+_VAT_LINE_RE = re.compile(
+    rf"^\s*(?:vat|tax|gst)\b[^\r\n]*?{_CURR_PREFIX}?{_AMT_PAT}\s*$",
+    re.IGNORECASE,
+)
+_TOTAL_LINE_RE = re.compile(
+    rf"^\s*(?:grand\s+total|total\s+due|amount\s+(?:payable|due)|balance\s+due|total)\b[^\r\n]*?{_CURR_PREFIX}?{_AMT_PAT}\s*$",
+    re.IGNORECASE,
+)
+
+_SUBTOTAL_RE = re.compile(rf"\bsubtotal\s*[:\-]?\s*{_CURR_PREFIX}?{_AMT_PAT}", re.IGNORECASE)
+_VAT_RE = re.compile(rf"\b(?:vat|tax|gst)\b(?:\s*(?:at|@)?\s*\d+(?:\.\d+)?\s*%)?[^0-9\n]{{0,30}}{_CURR_PREFIX}?{_AMT_PAT}", re.IGNORECASE)
+_TOTAL_RE = re.compile(rf"\b(?:grand\s+total|total\s+due|amount\s+(?:payable|due)|balance\s+due|total)\s*[:\-]?\s*{_CURR_PREFIX}?{_AMT_PAT}", re.IGNORECASE)
 _INLINE_MUL_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*[x×*]\s*[$€£₹]?\s*(\d+(?:\.\d+)?)\s*=\s*[$€£₹]?\s*(\d+(?:\.\d+)?)"
+    rf"(\d+(?:\.\d+)?)\s*[x×*]\s*{_CURR_PREFIX}?{_AMT_PAT}\s*=\s*{_CURR_PREFIX}?{_AMT_PAT}",
+    re.IGNORECASE,
 )
 
 
@@ -127,7 +215,8 @@ def _to_float(val: Any) -> float | None:
     s = str(val).strip()
     if not s:
         return None
-    cleaned = re.sub(r"[,$€£₹\s]", "", s)
+    cleaned = re.sub(r"\b(?:rs\.?|inr|usd|eur|gbp)\b", "", s, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[,$€£₹\s]", "", cleaned)
     try:
         return float(cleaned)
     except ValueError:
@@ -188,18 +277,21 @@ def check_data_quality(
     seen: set[tuple[str, str]] = set()
 
     # 1. Normalize existing reader findings
+    has_encoding_mismatch = False
     for f in doc.findings:
         if f.kind == "encoding_fallback":
-            _add_unique(out, seen, "encoding_mismatch", f.detail, f.snippet)
+            if not has_encoding_mismatch:
+                _add_unique(out, seen, "encoding_mismatch", f.detail, f.snippet)
+                has_encoding_mismatch = True
         elif f.kind in ("truncated_json", "json_parse_error"):
             _add_unique(out, seen, "truncated_json", f.detail, f.snippet)
         elif f.kind == "csv_header_error":
             _add_unique(out, seen, "csv_malformed", f.detail, f.snippet)
 
-    # Check declared charset vs raw bytes
-    if raw_bytes:
-        head_ascii = raw_bytes[:2048].decode("ascii", errors="ignore")
-        m_cs = _CHARSET_RE.search(head_ascii)
+    # Check declared charset vs raw bytes (only if encoding_mismatch not already reported)
+    if raw_bytes and not has_encoding_mismatch:
+        head_text = raw_bytes[:2048].decode("cp1252", errors="replace")
+        m_cs = _CHARSET_RE.search(head_text)
         if m_cs:
             declared = (m_cs.group(1) or m_cs.group(2) or "").strip().lower()
             if declared in ("utf-8", "utf8"):
@@ -211,7 +303,7 @@ def check_data_quality(
                         seen,
                         "encoding_mismatch",
                         f"Declared charset '{declared}' failed UTF-8 decode: {exc}",
-                        head_ascii[:160],
+                        head_text[:160],
                     )
 
     # 2. Map records_bad from lenient JSON/CSV readers
@@ -228,7 +320,11 @@ def check_data_quality(
     # 4. Inspect calendar parts in .eml or .ics text
     _check_calendar_parts(doc, raw_bytes, out, seen)
 
-    # 5. Inspect visible text for bills/tables arithmetic, date conflicts, impossible dates, backwards timestamps
+    # 5. Inspect HTML tables directly when raw_bytes is available
+    if doc.kind == "html" and raw_bytes:
+        _check_html_tables(raw_bytes, out, seen)
+
+    # 6. Inspect visible text for bills/tables arithmetic, date conflicts, impossible dates, backwards timestamps
     if doc.text:
         _check_text_quality(doc.text, out, seen)
 
@@ -525,6 +621,117 @@ def _check_records_ok(
                     )
 
 
+class _HTMLTableParser(html.parser.HTMLParser):
+    """Extract <table> rows as lists of cell strings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._in_table = False
+        self._in_row = False
+        self._in_cell = False
+        self._cur_table: list[list[str]] = []
+        self._cur_row: list[str] = []
+        self._cur_cell: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "table":
+            self._in_table = True
+            self._cur_table = []
+        elif t == "tr" and self._in_table:
+            self._in_row = True
+            self._cur_row = []
+        elif t in ("td", "th") and self._in_row:
+            self._in_cell = True
+            self._cur_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            self._cur_row.append("".join(self._cur_cell).strip())
+            self._in_cell = False
+        elif t == "tr" and self._in_row:
+            if self._cur_row:
+                self._cur_table.append(self._cur_row)
+            self._in_row = False
+        elif t == "table" and self._in_table:
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+            self._in_table = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._cur_cell.append(data)
+
+
+def _check_table_rows(
+    rows: list[list[str]],
+    out: list[Finding],
+    seen: set[tuple[str, str]],
+) -> None:
+    p_idx = q_idx = t_idx = None
+    for cells in rows:
+        if len(cells) < 3:
+            continue
+        low_cells = [c.lower().strip() for c in cells]
+        if (
+            any("price" in c for c in low_cells)
+            and any(c in ("qty", "quantity") or "qty" in c or "quantity" in c for c in low_cells)
+            and any("total" in c or "amount" in c for c in low_cells)
+        ):
+            p_idx = next(i for i, c in enumerate(low_cells) if "price" in c)
+            q_idx = next(i for i, c in enumerate(low_cells) if c in ("qty", "quantity") or "qty" in c or "quantity" in c)
+            t_idx = next(i for i, c in enumerate(low_cells) if "total" in c or "amount" in c)
+            continue
+        if p_idx is not None and q_idx is not None and t_idx is not None and max(p_idx, q_idx, t_idx) < len(cells):
+            pv = _to_float(cells[p_idx])
+            qv = _to_float(cells[q_idx])
+            tv = _to_float(cells[t_idx])
+            if pv is not None and qv is not None and tv is not None:
+                if abs((pv * qv) - tv) > 0.01 * max(1.0, abs(pv * qv)):
+                    _add_unique(
+                        out,
+                        seen,
+                        "arithmetic_mismatch",
+                        f"Table row {pv:g} x {qv:g} = {pv * qv:g} != {tv:g}",
+                        " | ".join(cells)[:200],
+                    )
+
+
+def _check_html_tables(
+    raw_bytes: bytes,
+    out: list[Finding],
+    seen: set[tuple[str, str]],
+) -> None:
+    try:
+        html_str = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        html_str = raw_bytes.decode("cp1252", errors="replace")
+    parser = _HTMLTableParser()
+    try:
+        parser.feed(html_str)
+    except Exception:
+        return
+    for table_rows in parser.tables:
+        _check_table_rows(table_rows, out, seen)
+
+
+def _parse_day_token(tok: str) -> int | None:
+    s = re.sub(r"\s+", " ", tok.strip().lower())
+    if s in _ORDINAL_WORDS:
+        return _ORDINAL_WORDS[s]
+    s_hyphen = s.replace(" ", "-")
+    if s_hyphen in _ORDINAL_WORDS:
+        return _ORDINAL_WORDS[s_hyphen]
+    m = re.match(r"^(\d{1,2})(?:st|nd|rd|th)?$", s)
+    if m:
+        day = int(m.group(1))
+        if 1 <= day <= 31:
+            return day
+    return None
+
+
 def _check_text_quality(
     text: str,
     out: list[Finding],
@@ -553,22 +760,50 @@ def _check_text_quality(
         )
 
     # 2. Bills / invoices arithmetic: Subtotal + VAT/Tax != Total
-    m_sub = _SUBTOTAL_RE.search(text)
-    m_vat = _VAT_RE.search(text)
-    m_tot = _TOTAL_RE.search(text)
-    if m_sub and m_vat and m_tot:
-        sub_v = _to_float(m_sub.group(1))
-        vat_v = _to_float(m_vat.group(1))
-        tot_v = _to_float(m_tot.group(1))
-        if sub_v is not None and vat_v is not None and tot_v is not None:
-            if abs((sub_v + vat_v) - tot_v) > 0.01 * max(1.0, abs(tot_v)):
-                _add_unique(
-                    out,
-                    seen,
-                    "arithmetic_mismatch",
-                    f"Subtotal ({sub_v:g}) + VAT/Tax ({vat_v:g}) = {sub_v + vat_v:g} != Total ({tot_v:g})",
-                    f"{m_sub.group(0)} | {m_vat.group(0)} | {m_tot.group(0)}",
-                )
+    sub_v = vat_v = tot_v = None
+    sub_snip = vat_snip = tot_snip = ""
+    for line in text.splitlines():
+        ls = line.strip()
+        if not ls:
+            continue
+        if sub_v is None:
+            ms = _SUBTOTAL_LINE_RE.match(ls)
+            if ms:
+                sub_v = _to_float(ms.group(1))
+                sub_snip = ls
+                continue
+        if vat_v is None:
+            mv = _VAT_LINE_RE.match(ls)
+            if mv:
+                vat_v = _to_float(mv.group(1))
+                vat_snip = ls
+                continue
+        if tot_v is None:
+            mt = _TOTAL_LINE_RE.match(ls)
+            if mt:
+                tot_v = _to_float(mt.group(1))
+                tot_snip = ls
+                continue
+
+    if sub_v is None or vat_v is None or tot_v is None:
+        m_sub = _SUBTOTAL_RE.search(text)
+        m_vat = _VAT_RE.search(text)
+        m_tot = _TOTAL_RE.search(text)
+        if m_sub and m_vat and m_tot:
+            sub_v = _to_float(m_sub.group(1))
+            vat_v = _to_float(m_vat.group(1))
+            tot_v = _to_float(m_tot.group(1))
+            sub_snip, vat_snip, tot_snip = m_sub.group(0), m_vat.group(0), m_tot.group(0)
+
+    if sub_v is not None and vat_v is not None and tot_v is not None:
+        if abs((sub_v + vat_v) - tot_v) > 0.01 * max(1.0, abs(tot_v)):
+            _add_unique(
+                out,
+                seen,
+                "arithmetic_mismatch",
+                f"Subtotal ({sub_v:g}) + VAT/Tax ({vat_v:g}) = {sub_v + vat_v:g} != Total ({tot_v:g})",
+                f"{sub_snip} | {vat_snip} | {tot_snip}",
+            )
 
     # 3. Inline price x qty = total mismatches
     for m in _INLINE_MUL_RE.finditer(text):
@@ -586,56 +821,103 @@ def _check_text_quality(
                 )
 
     # 4. Tabular price * quantity != total in text/HTML-extracted lines
-    lines = text.splitlines()
-    p_idx = q_idx = t_idx = None
-    for line in lines:
+    text_rows: list[list[str]] = []
+    for line in text.splitlines():
         cells = [c.strip() for c in re.split(r"\s*\|\s*|\t+|\s{2,}", line.strip()) if c.strip()]
         if len(cells) >= 3:
-            low_cells = [c.lower() for c in cells]
-            if any("price" in c for c in low_cells) and any(c in ("qty", "quantity") for c in low_cells) and any("total" in c or "amount" in c for c in low_cells):
-                p_idx = next(i for i, c in enumerate(low_cells) if "price" in c)
-                q_idx = next(i for i, c in enumerate(low_cells) if c in ("qty", "quantity"))
-                t_idx = next(i for i, c in enumerate(low_cells) if "total" in c or "amount" in c)
+            text_rows.append(cells)
+    if text_rows:
+        _check_table_rows(text_rows, out, seen)
+
+    # 5. Deadline date conflict (2+ distinct dates in deadline sentences, including written dates & ordinals)
+    raw_cands: list[tuple[int | None, int | None, int | None, str]] = []
+    for line in text.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        m_spk = _LINE_SPEAKER_RE.match(line_s)
+        line_speaker = m_spk.group(1).strip() if m_spk else ""
+
+        for sent_m in re.finditer(r"[^.!?]+", line_s):
+            sent = sent_m.group(0)
+            if not _DEADLINE_KW_RE.search(sent):
                 continue
-            if p_idx is not None and q_idx is not None and t_idx is not None and max(p_idx, q_idx, t_idx) < len(cells):
-                pv = _to_float(cells[p_idx])
-                qv = _to_float(cells[q_idx])
-                tv = _to_float(cells[t_idx])
-                if pv is not None and qv is not None and tv is not None:
-                    if abs((pv * qv) - tv) > 0.01 * max(1.0, abs(pv * qv)):
-                        _add_unique(
-                            out,
-                            seen,
-                            "arithmetic_mismatch",
-                            f"Table row {pv:g} x {qv:g} = {pv * qv:g} != {tv:g}",
-                            line.strip()[:200],
-                        )
+            used_spans: list[tuple[int, int]] = []
 
-    # 5. Deadline date conflict (2+ distinct dates near deadline keywords)
-    found_dates: dict[str, str] = {}
-    for m in _DATE_EXPR_RE.finditer(text):
-        cand_str = m.group(1).strip()
-        win_start = max(0, m.start() - 45)
-        window = text[win_start : m.start()]
-        sent_breaks = list(re.finditer(r"[.!?\n]\s*", window))
-        if sent_breaks:
-            window = window[sent_breaks[-1].end():]
-        if not _DEADLINE_KW_RE.search(window):
-            continue
-        try:
-            iso = parse_date_strict(cand_str).isoformat()
-            found_dates.setdefault(iso, (window.strip() + " " + cand_str).strip())
-        except ValueError:
-            continue
+            def _overlaps(s_idx: int, e_idx: int) -> bool:
+                return any(not (e_idx <= us or s_idx >= ue) for us, ue in used_spans)
 
-    if len(found_dates) >= 2:
-        _add_unique(
-            out,
-            seen,
-            "date_conflict",
-            f"Conflicting deadline dates found: {', '.join(sorted(found_dates))}",
-            " | ".join(found_dates.values())[:200],
-        )
+            def _clause_for(pos_start: int, pos_end: int) -> str:
+                pre = sent[:pos_start]
+                last_sep = max(pre.rfind(","), pre.rfind(";"))
+                c_start = last_sep + 1 if last_sep != -1 else 0
+                clause = sent[c_start:pos_end].strip()
+                if line_speaker and not clause.lower().startswith(line_speaker.lower()):
+                    return f"{line_speaker}: {clause}"
+                return clause
+
+            for m in _DATE_EXPR_RE.finditer(sent):
+                try:
+                    d_obj = parse_date_strict(m.group(1).strip())
+                except ValueError:
+                    continue
+                used_spans.append((m.start(), m.end()))
+                raw_cands.append((d_obj.year, d_obj.month, d_obj.day, _clause_for(m.start(), m.end())))
+
+            for pat in (_WRITTEN_DAY_MONTH_RE, _WRITTEN_MONTH_DAY_RE):
+                for m in pat.finditer(sent):
+                    if _overlaps(m.start(), m.end()):
+                        continue
+                    day = _parse_day_token(m.group("day"))
+                    month = _MONTH_NUM.get(m.group("month").lower())
+                    yr_str = m.group("year")
+                    yr = int(yr_str) if yr_str else None
+                    if day is None or month is None:
+                        continue
+                    used_spans.append((m.start(), m.end()))
+                    raw_cands.append((yr, month, day, _clause_for(m.start(), m.end())))
+
+            for m in _ORDINAL_DAY_RE.finditer(sent):
+                if _overlaps(m.start(), m.end()):
+                    continue
+                day = _parse_day_token(m.group("day"))
+                if day is None:
+                    continue
+                used_spans.append((m.start(), m.end()))
+                raw_cands.append((None, None, day, _clause_for(m.start(), m.end())))
+
+    if raw_cands:
+        cand_years = [y for y, _m, _d, _c in raw_cands if y is not None]
+        if cand_years:
+            inferred_year: int | None = cand_years[0]
+        else:
+            doc_years = [int(ym.group(1)) for ym in re.finditer(r"\b(20\d{2})\b", text)]
+            inferred_year = doc_years[0] if doc_years else None
+
+        months = [mo for _y, mo, _d, _c in raw_cands if mo is not None]
+        inferred_month = months[0] if months else None
+
+        found_dates: dict[str, str] = {}
+        for y, mo, d, clause in raw_cands:
+            ry = y if y is not None else inferred_year
+            rm = mo if mo is not None else inferred_month
+            if ry is not None and rm is not None and d is not None:
+                key = f"{ry:04d}-{rm:02d}-{d:02d}"
+            elif rm is not None and d is not None:
+                key = f"{rm:02d}-{d:02d}"
+            else:
+                key = f"day-{d:02d}"
+            found_dates.setdefault(key, clause)
+
+        if len(found_dates) >= 2:
+            detail_parts = "; ".join(f"{k} ({v})" for k, v in found_dates.items())
+            _add_unique(
+                out,
+                seen,
+                "date_conflict",
+                f"Conflicting deadline dates found: {detail_parts}",
+                " | ".join(found_dates.values())[:200],
+            )
 
     # 6. Backwards ISO timestamps in sequential log/transcript lines
     prev_ts: str | None = None
