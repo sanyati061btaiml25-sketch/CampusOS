@@ -233,7 +233,7 @@ No external services are needed for local development or mock-mode runs.
 
 ```powershell
 # 1. Clone
-git clone https://github.com/nisabmohd/CampusOS.git
+git clone https://github.com/sanyati061btaiml25-sketch/CampusOS.git 
 cd CampusOS
 
 # 2. Virtual environment
