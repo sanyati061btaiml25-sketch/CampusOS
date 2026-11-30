@@ -80,7 +80,7 @@ python -m campusos.api
 # 3. In a second terminal, start the frontend (pointing to the API)
 cd frontend
 npm install
-$env:VITE_API_URL = "http://localhost:8000"   # or set in frontend/.env
+$env:VITE_API_URL = "http://127.0.0.1:8000"   # or set in frontend/.env
 npm run dev
 ```
 

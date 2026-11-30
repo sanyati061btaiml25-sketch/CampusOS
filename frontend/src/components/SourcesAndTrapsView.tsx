@@ -15,6 +15,9 @@ interface Props {
   trapResults: TrapPackResult[];
   trapPackNotRunYet?: boolean;
   coverage?: CoverageFunnelData | null;
+  isDemoMode?: boolean;
+  sourcesError?: string | null;
+  trapPackError?: string | null;
   isRunning: boolean;
   isKilled: boolean;
   onToggleSource: (id: string) => void;
@@ -34,6 +37,9 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
   trapResults,
   trapPackNotRunYet = false,
   coverage = null,
+  isDemoMode = false,
+  sourcesError = null,
+  trapPackError = null,
   isRunning,
   isKilled,
   onToggleSource,
@@ -149,6 +155,12 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
           </span>
         </div>
 
+        {sourcesError && (
+          <div className="banner banner-killed" style={{ marginBottom: 12 }}>
+            <strong>Sources endpoint error:</strong> {sourcesError}
+          </div>
+        )}
+
         <div style={{ overflowX: 'auto' }}>
           <table className="table">
             <thead>
@@ -158,7 +170,7 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
                 <th>Circuit Breaker</th>
                 <th>Last Checked</th>
                 <th>Health</th>
-                <th>Actions</th>
+                {isDemoMode && <th>Actions</th>}
               </tr>
             </thead>
             <tbody>
@@ -171,18 +183,24 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
                     </div>
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>
-                    {src.contentHash}
+                    {src.contentHash || '—'}
                   </td>
                   <td>
-                    <button
-                      type="button"
-                      className={`pill ${src.circuitBreaker === 'closed' ? 'pill-emerald' : 'pill-red'}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => onToggleCircuitBreaker(src.id)}
-                      title="Toggle circuit breaker state"
-                    >
-                      {src.circuitBreaker === 'closed' ? 'Closed (Active)' : 'Open (Backed Off)'}
-                    </button>
+                    {isDemoMode ? (
+                      <button
+                        type="button"
+                        className={`pill ${src.circuitBreaker === 'closed' ? 'pill-emerald' : 'pill-red'}`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => onToggleCircuitBreaker(src.id)}
+                        title="Toggle circuit breaker state"
+                      >
+                        {src.circuitBreaker === 'closed' ? 'Closed (Active)' : 'Open (Backed Off)'}
+                      </button>
+                    ) : (
+                      <span className={`pill ${src.circuitBreaker === 'closed' ? 'pill-emerald' : 'pill-red'}`}>
+                        {src.circuitBreaker === 'closed' ? 'Closed (Active)' : 'Open (Backed Off)'}
+                      </span>
+                    )}
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>
                     {src.lastChecked}
@@ -198,31 +216,35 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
                       </span>
                     )}
                   </td>
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <button
-                        className="btn btn-secondary"
-                        style={{ height: 30, padding: '0 10px', fontSize: 12 }}
-                        onClick={() => onTestSource(src.id)}
-                        disabled={isRunning || isKilled}
-                      >
-                        <RefreshCw size={12} /> Poll
-                      </button>
-                      <button
-                        className="btn btn-ghost"
-                        style={{ height: 30, padding: '0 10px', fontSize: 12 }}
-                        onClick={() => onToggleSource(src.id)}
-                      >
-                        {src.enabled ? 'Disable' : 'Enable'}
-                      </button>
-                    </div>
-                  </td>
+                  {isDemoMode && (
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button
+                          className="btn btn-secondary"
+                          style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                          onClick={() => onTestSource(src.id)}
+                          disabled={isRunning || isKilled}
+                        >
+                          <RefreshCw size={12} /> Poll
+                        </button>
+                        <button
+                          className="btn btn-ghost"
+                          style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                          onClick={() => onToggleSource(src.id)}
+                        >
+                          {src.enabled ? 'Disable' : 'Enable'}
+                        </button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
 
+        {isDemoMode && (
+          <>
         {/* Add Allowlisted Source */}
         <form
           onSubmit={handleSubmit}
@@ -280,6 +302,8 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
             {formError}
           </div>
         )}
+          </>
+        )}
       </div>
 
       {/* Trap Pack Runner Results (Isolated from student dashboard) */}
@@ -305,14 +329,22 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
               6 files were safe by design (ignored), not detected. See NOTES.md
             </p>
           </div>
-          <button
-            className="btn btn-primary"
-            onClick={onRunTrapPack}
-            disabled={isRunning || isKilled}
-          >
-            <Play size={14} /> Run Trap Pack Suite
-          </button>
+          {isDemoMode && (
+            <button
+              className="btn btn-primary"
+              onClick={onRunTrapPack}
+              disabled={isRunning || isKilled}
+            >
+              <Play size={14} /> Run Trap Pack Suite
+            </button>
+          )}
         </div>
+
+        {trapPackError && (
+          <div className="banner banner-killed" style={{ marginBottom: 12 }}>
+            <strong>Trap Pack endpoint error:</strong> {trapPackError}
+          </div>
+        )}
 
         {trapPackNotRunYet ? (
           <div className="banner" style={{ marginBottom: 0 }}>

@@ -11,6 +11,8 @@ import { AgentStage, AuditEvent, RunMode, RunTelemetry } from '../types';
 interface Props {
   telemetry: RunTelemetry;
   events: AuditEvent[];
+  isDemoMode?: boolean;
+  error?: string | null;
   onChangeRunMode: (mode: RunMode) => void;
   onToggleKillSwitch?: (nextOn: boolean) => void;
   onExportTrace: () => void;
@@ -33,6 +35,8 @@ const STAGES: Array<{ key: AgentStage; label: string }> = [
 export const AuditTraceView: React.FC<Props> = ({
   telemetry,
   events,
+  isDemoMode = false,
+  error = null,
   onChangeRunMode,
   onToggleKillSwitch,
   onExportTrace,
@@ -62,40 +66,52 @@ export const AuditTraceView: React.FC<Props> = ({
         >
           <div>
             <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Activity size={18} /> Tool Gateway &amp; 11-Stage Run Loop
+              <Activity size={18} /> Tool Gateway &amp; Pipeline Run Loop
             </h2>
             <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-muted)' }}>
               Every tool call passes through one Tool Gateway: kill-switch check → allowlist → per-run budgets → execute → audit log.
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'inline-flex', border: '1px solid var(--border-strong)', borderRadius: 'var(--radius-sm)', overflow: 'hidden' }}>
-              {(['mock', 'replay', 'live'] as RunMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => onChangeRunMode(mode)}
-                  style={{
-                    border: 'none',
-                    padding: '6px 12px',
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    textTransform: 'capitalize',
-                    background: telemetry.runMode === mode ? 'var(--brand-primary)' : '#ffffff',
-                    color: telemetry.runMode === mode ? '#ffffff' : 'var(--text-secondary)',
-                  }}
-                >
-                  {mode}
-                </button>
-              ))}
-            </div>
+            {isDemoMode ? (
+              <div style={{ display: 'inline-flex', border: '1px solid var(--border-strong)', borderRadius: 'var(--radius-sm)', overflow: 'hidden' }}>
+                {(['mock', 'replay', 'live'] as RunMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onChangeRunMode(mode)}
+                    style={{
+                      border: 'none',
+                      padding: '6px 12px',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      textTransform: 'capitalize',
+                      background: telemetry.runMode === mode ? 'var(--brand-primary)' : '#ffffff',
+                      color: telemetry.runMode === mode ? '#ffffff' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="pill pill-indigo" style={{ textTransform: 'uppercase' }}>
+                Mode: {telemetry.runMode}
+              </span>
+            )}
 
-            <button className="btn-primary" onClick={onExportTrace}>
-              <Download size={14} /> Export traces/{telemetry.runId}.jsonl
+            <button className="btn-primary" onClick={onExportTrace} disabled={!telemetry.runId}>
+              <Download size={14} /> {telemetry.runId ? `Export traces/${telemetry.runId}.jsonl` : 'No run trace yet'}
             </button>
           </div>
         </div>
+
+        {error && (
+          <div className="banner banner-killed" style={{ marginBottom: 14 }}>
+            <strong>Audit endpoint error:</strong> {error}
+          </div>
+        )}
 
         {/* Gateway Choke-Point Telemetry Grid */}
         <div className="facts-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', marginBottom: 16 }}>
@@ -118,24 +134,28 @@ export const AuditTraceView: React.FC<Props> = ({
           <div className="fact-box">
             <div className="fact-label">Requests Budget</div>
             <div className="fact-val mono">
-              {telemetry.requestsUsed} / {telemetry.requestsLimit}
+              {telemetry.requestsLimit > 0 ? `${telemetry.requestsUsed} / ${telemetry.requestsLimit}` : '—'}
             </div>
           </div>
           <div className="fact-box">
             <div className="fact-label">Token Budget</div>
             <div className="fact-val mono">
-              {(telemetry.tokensUsed ?? 0).toLocaleString()} / {(telemetry.tokensLimit ?? 0).toLocaleString()}
+              {telemetry.tokensLimit > 0
+                ? `${(telemetry.tokensUsed ?? 0).toLocaleString()} / ${(telemetry.tokensLimit ?? 0).toLocaleString()}`
+                : '—'}
             </div>
           </div>
           <div className="fact-box">
             <div className="fact-label">Spend &amp; Time Cap</div>
             <div className="fact-val mono">
-              ${(telemetry.estimatedCostUsd ?? 0).toFixed(3)} / ${(telemetry.costLimitUsd ?? 0).toFixed(2)} · {telemetry.elapsedSeconds ?? 0}s/{telemetry.timeLimitSeconds ?? 0}s
+              {telemetry.costLimitUsd > 0 || telemetry.timeLimitSeconds > 0
+                ? `$${(telemetry.estimatedCostUsd ?? 0).toFixed(3)} / $${(telemetry.costLimitUsd ?? 0).toFixed(2)} · ${telemetry.elapsedSeconds ?? 0}s/${telemetry.timeLimitSeconds ?? 0}s`
+                : '—'}
             </div>
           </div>
           <div className="fact-box">
             <div className="fact-label">Daemon Heartbeat</div>
-            <div className="fact-val mono">{telemetry.heartbeatAt}</div>
+            <div className="fact-val mono">{telemetry.heartbeatAt || '—'}</div>
           </div>
         </div>
 

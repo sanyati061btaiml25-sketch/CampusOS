@@ -18,6 +18,7 @@ interface Props {
   reviewQueue: Opportunity[];
   reviewQueueEntries?: ReviewQueueEntry[];
   eligibleOpportunities: Opportunity[];
+  error?: string | null;
   onApproveReviewItem: (id: string) => void;
   onDismissReviewItem: (id: string) => void;
   onInspectOpportunity: (id: string) => void;
@@ -28,6 +29,7 @@ export const SandboxInboxView: React.FC<Props> = ({
   reviewQueue,
   reviewQueueEntries,
   eligibleOpportunities,
+  error = null,
   onApproveReviewItem,
   onDismissReviewItem,
   onInspectOpportunity,
@@ -54,6 +56,12 @@ export const SandboxInboxView: React.FC<Props> = ({
           <CalendarPlus size={15} /> Download All Deadlines (.ics)
         </button>
       </div>
+
+      {error && (
+        <div className="banner banner-killed">
+          <strong>Inbox endpoint error:</strong> {error}
+        </div>
+      )}
 
       {/* Review Queue (uncertain / conflicting / scam flags) */}
       <div className="panel">
@@ -205,7 +213,7 @@ export const SandboxInboxView: React.FC<Props> = ({
           <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
             Sandbox Digest Inbox ({digests.length})
           </h3>
-          <span className="pill pill-indigo mono">aarav.sandbox@campusos.local</span>
+          <span className="pill pill-indigo mono">{digests[0]?.recipient || 'outbox/'}</span>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
