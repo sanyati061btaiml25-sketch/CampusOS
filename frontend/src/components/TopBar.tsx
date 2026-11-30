@@ -1,6 +1,6 @@
 import React from 'react';
 import { Play, Square, Upload } from 'lucide-react';
-import { AgentRunState, RunMode } from '../types';
+import { AgentRunState, ProfileSummary, RunMode } from '../types';
 
 export type NavTab = 'opps' | 'inbox' | 'sources' | 'audit' | 'profile';
 
@@ -12,6 +12,10 @@ interface TopBarProps {
   auditCount: number;
   telemetryState: AgentRunState;
   runMode: RunMode;
+  isOffline?: boolean;
+  profiles?: ProfileSummary[];
+  selectedProfileId?: number;
+  onSelectProfile?: (id: number) => void;
   onStartRun: () => void;
   onKillSwitch: () => void;
   onOpenImport: () => void;
@@ -40,6 +44,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   auditCount,
   telemetryState,
   runMode,
+  isOffline = false,
+  profiles,
+  selectedProfileId,
+  onSelectProfile,
   onStartRun,
   onKillSwitch,
   onOpenImport,
@@ -112,30 +120,53 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </nav>
 
-        {/* Right: Mode Badge, Status & Actions */}
+        {/* Right: Profile Switcher, Mode Badge, Status & Actions */}
         <div className="header-actions">
+          {profiles && profiles.length > 0 && onSelectProfile && (
+            <select
+              aria-label="Active Profile"
+              value={selectedProfileId ?? profiles[0].id}
+              onChange={(e) => onSelectProfile(Number(e.target.value))}
+              style={{
+                height: 32,
+                padding: '0 8px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--border-strong)',
+                background: '#ffffff',
+                fontSize: 12.5,
+                fontWeight: 600,
+              }}
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          )}
           <span
-            className={`mode-badge ${runMode}`}
-            title={`Run mode: ${MODE_LABEL[runMode]}`}
+            className={`mode-badge ${isOffline ? 'offline' : runMode}`}
+            title={isOffline ? 'API unreachable' : `Run mode: ${MODE_LABEL[runMode]}`}
+            style={isOffline ? { background: '#991b1b', color: '#ffffff' } : undefined}
           >
-            {MODE_LABEL[runMode]}
+            {isOffline ? 'OFFLINE' : MODE_LABEL[runMode]}
           </span>
-          <div className={`status-pill ${telemetryState}`}>
+          <div className={`status-pill ${isOffline ? 'error' : telemetryState}`}>
             <span className="status-pill-dot" />
-            <span>{STATE_LABEL[telemetryState]}</span>
+            <span>{isOffline ? 'Offline' : STATE_LABEL[telemetryState]}</span>
           </div>
-          {telemetryState === 'running' ? (
+          {telemetryState === 'running' && !isOffline ? (
             <button type="button" className="btn btn-danger" onClick={onKillSwitch}>
               <Square size={13} />
               Stop
             </button>
           ) : (
-            <button type="button" className="btn btn-primary" onClick={onStartRun}>
+            <button type="button" className="btn btn-primary" onClick={onStartRun} disabled={isOffline}>
               <Play size={13} />
               Run Agent
             </button>
           )}
-          <button type="button" className="btn btn-secondary" onClick={onOpenImport}>
+          <button type="button" className="btn btn-secondary" onClick={onOpenImport} disabled={isOffline}>
             <Upload size={13} />
             Import
           </button>

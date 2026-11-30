@@ -37,6 +37,17 @@ export interface StudentProfile {
   preferredLocations: string[];
   minStipendMonthlyInr: number;
   draftConsent: boolean;
+  currentlyEnrolled?: boolean;
+  experienceYears?: number;
+  seniorityTargets?: string[];
+  roleKeywords?: string[];
+  workAuth?: Record<string, string>;
+  remoteOk?: boolean;
+}
+
+export interface ProfileSummary {
+  id: number;
+  label: string;
 }
 
 export interface ScoreBreakdown {

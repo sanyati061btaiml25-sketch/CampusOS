@@ -6,6 +6,7 @@ import {
   CoverageFunnelData,
   Opportunity,
   OpportunityFilters,
+  ProfileSummary,
   ReviewQueueEntry,
   RunMode,
   RunTelemetry,
@@ -47,6 +48,7 @@ import {
   postReviewResolution,
   postRunRequest,
   putProfile,
+  putProfileSearchIntent,
   runMockAutonomousPipeline,
   ApiClientError,
 } from './services/api';
@@ -95,12 +97,44 @@ function formatEndpointError(endpoint: string, reason: unknown): string {
   return `${endpoint} failed: ${reason instanceof Error ? reason.message : 'Unknown error'}`;
 }
 
+function mapApiProfileToUi(raw: Record<string, unknown>): StudentProfile {
+  const si = (raw.search_intent as Record<string, unknown> | null | undefined) ?? {};
+  const wa = raw.work_auth;
+  return {
+    name: String(raw.label ?? ''),
+    degree: String(raw.education_level ?? 'bachelor'),
+    discipline: String(raw.education_field ?? ''),
+    graduationYear: Number(raw.graduation_year ?? 0),
+    cgpa: 0,
+    skills: Array.isArray(raw.skills) ? (raw.skills as string[]) : [],
+    preferredRoles: [],
+    preferredLocations: Array.isArray(raw.preferred_locations)
+      ? (raw.preferred_locations as string[])
+      : [],
+    minStipendMonthlyInr: 0,
+    draftConsent: false,
+    currentlyEnrolled: Boolean(raw.currently_enrolled ?? true),
+    experienceYears: Number(raw.experience_years ?? 0),
+    seniorityTargets: Array.isArray(si.seniority) ? (si.seniority as string[]) : ['intern'],
+    roleKeywords: Array.isArray(si.role_keywords) ? (si.role_keywords as string[]) : [],
+    workAuth:
+      wa && typeof wa === 'object' && !Array.isArray(wa)
+        ? (wa as Record<string, string>)
+        : {},
+    remoteOk: si.remote_ok !== undefined ? Boolean(si.remote_ok) : true,
+  };
+}
+
 export const App: React.FC = () => {
   const [profile, setProfile] = useState<StudentProfile>(() =>
     IS_DEMO_MODE ? DEFAULT_PROFILE : EMPTY_PROFILE
   );
   const [profileLoaded, setProfileLoaded] = useState<boolean>(IS_DEMO_MODE);
   const [profileId, setProfileId] = useState<number | string>(1);
+  const [profilesList, setProfilesList] = useState<ProfileSummary[]>([]);
+  const rawProfilesRef = useRef<Array<Record<string, unknown>>>([]);
+  const selectedProfileIdRef = useRef<number | null>(null);
+  const profileLoadedRef = useRef<boolean>(IS_DEMO_MODE);
   const [sources, setSources] = useState<SourceFeed[]>(() =>
     IS_DEMO_MODE ? INITIAL_SOURCES : []
   );
@@ -169,7 +203,8 @@ export const App: React.FC = () => {
   telemetryRef.current = telemetry;
   const lastEventSeqRef = useRef(0);
 
-  const loadFastApiData = async () => {
+  const loadFastApiData = async (overrideProfileId?: number) => {
+    const activeProfileId = overrideProfileId ?? selectedProfileIdRef.current ?? undefined;
     let statusRes;
     try {
       statusRes = await getApiStatus();
@@ -184,6 +219,7 @@ export const App: React.FC = () => {
         setAuditEvents([]);
         setCoverage(null);
         setProfileLoaded(false);
+        profileLoadedRef.current = false;
         return;
       }
       setApiUnreachable(false);
@@ -234,7 +270,7 @@ export const App: React.FC = () => {
 
     const [oppsSettled, sourcesSettled, trapSettled, profilesSettled, reviewSettled, actionsSettled, covSettled, evtsSettled] =
       await Promise.allSettled([
-        getApiOpportunities({ limit: 200, offset: 0 }),
+        getApiOpportunities({ profile_id: activeProfileId, limit: 200, offset: 0 }),
         getApiSources(),
         getApiTrapPack(),
         getApiProfiles(),
@@ -308,27 +344,35 @@ export const App: React.FC = () => {
     }
 
     if (profilesSettled.status === 'fulfilled') {
-      const firstProf = profilesSettled.value.items[0];
-      if (firstProf) {
-        setProfileLoaded(true);
-        if (firstProf.id != null) setProfileId(firstProf.id as number);
-        setProfile((prev) => ({
-          ...prev,
-          name: String(firstProf.label ?? ''),
-          degree: String(firstProf.education_level ?? ''),
-          discipline: String(firstProf.education_field ?? ''),
-          graduationYear: Number(firstProf.graduation_year ?? 0),
-          skills: Array.isArray(firstProf.skills) ? (firstProf.skills as string[]) : [],
-          preferredLocations: Array.isArray(firstProf.preferred_locations)
-            ? (firstProf.preferred_locations as string[])
-            : [],
-        }));
+      const items = profilesSettled.value.items || [];
+      rawProfilesRef.current = items;
+      setProfilesList(
+        items
+          .filter((p) => p.id != null)
+          .map((p) => ({ id: Number(p.id), label: String(p.label ?? `Profile #${p.id}`) }))
+      );
+      if (items.length > 0) {
+        const chosenId =
+          selectedProfileIdRef.current != null &&
+          items.some((p) => Number(p.id) === selectedProfileIdRef.current)
+            ? selectedProfileIdRef.current
+            : Number(items[0].id);
+        const chosen = items.find((p) => Number(p.id) === chosenId) ?? items[0];
+
+        if (!profileLoadedRef.current || selectedProfileIdRef.current !== chosenId) {
+          selectedProfileIdRef.current = chosenId;
+          setProfileId(chosenId);
+          setProfile(mapApiProfileToUi(chosen));
+          setProfileLoaded(true);
+          profileLoadedRef.current = true;
+        }
       } else {
         setProfileLoaded(false);
+        profileLoadedRef.current = false;
       }
     } else {
       nextErrs.profile = formatEndpointError('/api/profiles', profilesSettled.reason);
-      setProfileLoaded(false);
+      if (!profileLoadedRef.current) setProfileLoaded(false);
     }
 
     if (reviewSettled.status === 'fulfilled') {
@@ -589,25 +633,65 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const handleSaveProfile = async (updated: StudentProfile) => {
+  const handleSelectProfile = (newId: number) => {
+    selectedProfileIdRef.current = newId;
+    setProfileId(newId);
+    setSelectedId(null);
+    const found = rawProfilesRef.current.find((p) => Number(p.id) === newId);
+    if (found) {
+      setProfile(mapApiProfileToUi(found));
+      setProfileLoaded(true);
+      profileLoadedRef.current = true;
+    }
+    void loadFastApiData(newId);
+  };
+
+  const handleSaveProfile = async (updated: StudentProfile): Promise<boolean> => {
     if (IS_FASTAPI_MODE) {
+      const validEdu = ['high_school', 'bachelor', 'master', 'phd'];
+      const eduLevel = validEdu.includes(updated.degree) ? updated.degree : 'bachelor';
       try {
+        setApiError(null);
         await putProfile(profileId, {
-          education_level: updated.degree.toLowerCase().includes('master') ? 'master' : 'bachelor',
-          education_field: updated.discipline,
-          currently_enrolled: true,
-          graduation_year: updated.graduationYear,
+          education_level: eduLevel,
+          education_field: updated.discipline || null,
+          currently_enrolled: updated.currentlyEnrolled ?? true,
+          graduation_year:
+            updated.graduationYear >= 1990 && updated.graduationYear <= 2100
+              ? updated.graduationYear
+              : null,
+          experience_years: updated.experienceYears ?? 0,
           skills: updated.skills,
+          work_auth: updated.workAuth ?? {},
           preferred_locations: updated.preferredLocations,
         });
+        try {
+          await putProfileSearchIntent(profileId, {
+            role_keywords: updated.roleKeywords ?? [],
+            seniority:
+              updated.seniorityTargets && updated.seniorityTargets.length > 0
+                ? updated.seniorityTargets
+                : ['intern'],
+            locations: updated.preferredLocations,
+            remote_ok: updated.remoteOk ?? true,
+            confirmed: true,
+          });
+        } catch (siErr) {
+          if (!(siErr instanceof ApiClientError && siErr.status === 404)) {
+            throw siErr;
+          }
+        }
+        setProfile(updated);
+        profileLoadedRef.current = true;
+        await loadFastApiData(Number(profileId));
+        return true;
       } catch (err) {
         setApiError(err instanceof Error ? err.message : 'Failed to update profile');
+        return false;
       }
     }
     setProfile(updated);
-    if (IS_FASTAPI_MODE) {
-      await loadFastApiData();
-    }
+    return true;
   };
 
   const handleImportJson = (jsonText: string) => {
@@ -718,6 +802,10 @@ export const App: React.FC = () => {
         auditCount={auditEvents.length}
         telemetryState={telemetry.state}
         runMode={telemetry.runMode}
+        isOffline={!IS_DEMO_MODE && apiUnreachable}
+        profiles={!IS_DEMO_MODE ? profilesList : undefined}
+        selectedProfileId={Number(profileId)}
+        onSelectProfile={handleSelectProfile}
         onStartRun={handleStartRun}
         onKillSwitch={handleKillSwitch}
         onOpenImport={() => setImportModalOpen(true)}
@@ -990,6 +1078,8 @@ export const App: React.FC = () => {
         {activeTab === 'profile' && (
           <ProfileView
             profile={profile}
+            profileId={profileId}
+            isDemoMode={IS_DEMO_MODE}
             isLoaded={profileLoaded}
             error={!IS_DEMO_MODE ? endpointErrors.profile : null}
             onSaveProfile={handleSaveProfile}
