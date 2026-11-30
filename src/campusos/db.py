@@ -131,7 +131,7 @@ def init_db(
     rq_sql_row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='review_queue'"
     ).fetchone()
-    if rq_sql_row and "'data_quality'" not in (rq_sql_row["sql"] or ""):
+    if rq_sql_row and "'link_broken'" not in (rq_sql_row["sql"] or ""):
         conn.execute("PRAGMA foreign_keys = OFF")
         conn.execute(
             """CREATE TABLE review_queue_new (
@@ -143,7 +143,7 @@ def init_db(
                                                       'possible_scam','conflict','extract_failed','work_auth_unclear',
                                                       'graduation_window_missing','experience_check_needed',
                                                       'remote_scope_unclear','location_unclear','deadline_missing',
-                                                      'data_quality')),
+                                                      'data_quality','link_broken')),
                 detail          TEXT    CHECK (length(detail) <= 500),
                 created_at      DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                 resolved_at     DATETIME,

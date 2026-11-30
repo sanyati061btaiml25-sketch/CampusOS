@@ -294,7 +294,7 @@ CREATE TABLE IF NOT EXISTS review_queue (
                                           'possible_scam','conflict','extract_failed','work_auth_unclear',
                                           'graduation_window_missing','experience_check_needed',
                                           'remote_scope_unclear','location_unclear','deadline_missing',
-                                          'data_quality')),
+                                          'data_quality','link_broken')),
     detail          TEXT    CHECK (length(detail) <= 500),
     created_at      DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     resolved_at     DATETIME,

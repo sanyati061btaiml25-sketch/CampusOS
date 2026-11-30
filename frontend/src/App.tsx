@@ -3,8 +3,10 @@ import { Search } from 'lucide-react';
 import {
   AgentStage,
   AuditEvent,
+  CoverageFunnelData,
   Opportunity,
   OpportunityFilters,
+  ReviewQueueEntry,
   RunMode,
   RunTelemetry,
   SandboxDigestMessage,
@@ -25,9 +27,13 @@ import {
   applyOpportunityFilters,
   createEmptyFilters,
   DEFAULT_RUN_MODE,
+  getActionFileUrl,
+  getApiActions,
+  getApiCoverage,
   getApiEvents,
   getApiOpportunities,
   getApiProfiles,
+  getApiReviewQueue,
   getApiSources,
   getApiStatus,
   getApiTrapPack,
@@ -85,6 +91,8 @@ export const App: React.FC = () => {
   const [trapResults, setTrapResults] = useState<TrapPackResult[]>(() =>
     IS_FASTAPI_MODE ? [] : INITIAL_TRAP_PACK_RESULTS
   );
+  const [reviewQueueItems, setReviewQueueItems] = useState<ReviewQueueEntry[]>([]);
+  const [coverage, setCoverage] = useState<CoverageFunnelData | null>(null);
   const [trapPackNotRunYet, setTrapPackNotRunYet] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
   const [filters, setFilters] = useState<OpportunityFilters>(createEmptyFilters());
@@ -129,13 +137,17 @@ export const App: React.FC = () => {
 
   const loadFastApiData = async () => {
     try {
-      const [statusRes, oppsRes, sourcesRes, trapRes, profilesRes] = await Promise.all([
-        getApiStatus(),
-        getApiOpportunities({ limit: 50, offset: 0 }),
-        getApiSources(),
-        getApiTrapPack(),
-        getApiProfiles(),
-      ]);
+      const [statusRes, oppsRes, sourcesRes, trapRes, profilesRes, reviewRes, actionsRes, covRes] =
+        await Promise.all([
+          getApiStatus(),
+          getApiOpportunities({ limit: 200, offset: 0 }),
+          getApiSources(),
+          getApiTrapPack(),
+          getApiProfiles(),
+          getApiReviewQueue(false),
+          getApiActions(),
+          getApiCoverage(),
+        ]);
 
       setApiError(null);
       const latestRun = statusRes.latest_run;
@@ -233,6 +245,56 @@ export const App: React.FC = () => {
         }));
       }
 
+      setReviewQueueItems(
+        (reviewRes.items || []).map((r) => ({
+          id: String(r.id),
+          opportunityId: r.opportunity?.id != null ? String(r.opportunity.id) : '',
+          title: r.opportunity?.title || 'Opportunity',
+          company: r.opportunity?.company || r.opportunity?.source?.name || 'Unknown',
+          sourceName: r.opportunity?.source?.name || 'backend',
+          reason: r.reason,
+          detail: r.detail,
+          applyUrl: r.opportunity?.apply_url || '',
+          createdAt: r.created_at,
+        }))
+      );
+
+      const digestActions = (actionsRes.items || []).filter((a) => a.type === 'digest');
+      setDigests(
+        digestActions.map((a) => ({
+          id: `action-${a.id}`,
+          runId: `run-${a.run_id}`,
+          sentAt: a.sent_at || a.created_at,
+          recipient: a.target,
+          subject: `CampusOS Digest #${a.id} (Run #${a.run_id})`,
+          eligibleCount: 0,
+          newCount: 0,
+          urgentCount: 0,
+          reviewCount: reviewRes.total ?? reviewRes.items?.length ?? 0,
+          actionId: a.id,
+          fileUrl: getActionFileUrl(a.id),
+          payloadRef: a.payload_ref ?? a.target,
+          highlights: [],
+        }))
+      );
+
+      if (covRes && (covRes.listings_found != null || covRes.coverage != null)) {
+        const covObj = (covRes.coverage as Record<string, unknown> | undefined) ?? covRes;
+        setCoverage({
+          runId: typeof covObj.run_id === 'number' ? covObj.run_id : undefined,
+          listingsFound: Number(covObj.listings_found ?? 0),
+          afterDedup: Number(covObj.after_dedup ?? 0),
+          afterPrefilter: Number(covObj.after_prefilter ?? 0),
+          afterExtract: Number(covObj.after_extract ?? 0),
+          afterSeniority: Number(covRes.after_seniority ?? 0),
+          afterEligibility: Number(covRes.after_eligibility ?? 0),
+          notifyCount: Number(covRes.notify_count ?? 0),
+          reviewCount: Number(covRes.review_count ?? 0),
+          notCoveredNote:
+            typeof covObj.not_covered_note === 'string' ? covObj.not_covered_note : undefined,
+        });
+      }
+
       const evtsRes = await getApiEvents({
         run_id: latestRun?.id,
         after_seq: lastEventSeqRef.current,
@@ -241,7 +303,7 @@ export const App: React.FC = () => {
       if (evtsRes.items.length > 0) {
         lastEventSeqRef.current = evtsRes.items[evtsRes.items.length - 1].seq;
         const mappedEvts: AuditEvent[] = evtsRes.items.map((e) => ({
-          id: `evt-${e.seq}`,
+          id: `evt-${latestRun?.id ?? 0}-${e.seq}`,
           runId: latestRun ? `run-${latestRun.id}` : 'run-0',
           timestamp: e.ts,
           stage: (e.stage as AuditEvent['stage']) || 'scheduler',
@@ -257,7 +319,11 @@ export const App: React.FC = () => {
           summary: e.result_summary || e.input_summary || e.type,
           detail: e.reason || e.error || '',
         }));
-        setAuditEvents((prev) => [...mappedEvts.reverse(), ...prev]);
+        setAuditEvents((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          const fresh = mappedEvts.reverse().filter((x) => !seen.has(x.id));
+          return fresh.length > 0 ? [...fresh, ...prev] : prev;
+        });
       }
     } catch (err) {
       const msg =
@@ -322,24 +388,26 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleKillSwitch = async () => {
+  const handleKillSwitch = async (nextOn?: boolean) => {
+    const currentlyKilled = telemetry.killSwitchDbFlag || telemetry.killSwitchFileFlag;
+    const targetOn = typeof nextOn === 'boolean' ? nextOn : !currentlyKilled;
     if (IS_FASTAPI_MODE) {
       try {
         setApiError(null);
-        await postKillSwitch(true);
+        await postKillSwitch(targetOn);
         await loadFastApiData();
       } catch (err) {
         setApiError(err instanceof Error ? err.message : 'Kill-switch request failed');
       }
       return;
     }
-    killedRef.current = true;
+    killedRef.current = targetOn;
     setTelemetry((prev) => ({
       ...prev,
-      state: 'killed',
-      killSwitchDbFlag: true,
-      killSwitchFileFlag: true,
-      finishedAt: nowIstString(),
+      state: targetOn ? 'killed' : 'idle',
+      killSwitchDbFlag: targetOn,
+      killSwitchFileFlag: targetOn,
+      finishedAt: targetOn ? nowIstString() : prev.finishedAt,
     }));
   };
 
@@ -376,10 +444,12 @@ export const App: React.FC = () => {
     if (IS_FASTAPI_MODE) {
       try {
         await postReviewResolution(id, 'accepted');
+        await loadFastApiData();
       } catch (err) {
         setApiError(err instanceof Error ? err.message : 'Failed to accept review item');
         return;
       }
+      return;
     }
     setOpportunities((ops) =>
       ops.map((o) => (o.id === id ? { ...o, eligibilityStatus: 'eligible' } : o))
@@ -390,10 +460,12 @@ export const App: React.FC = () => {
     if (IS_FASTAPI_MODE) {
       try {
         await postReviewResolution(id, 'rejected');
+        await loadFastApiData();
       } catch (err) {
         setApiError(err instanceof Error ? err.message : 'Failed to reject review item');
         return;
       }
+      return;
     }
     setOpportunities((ops) =>
       ops.map((o) => (o.id === id ? { ...o, dismissed: true } : o))
@@ -503,9 +575,9 @@ export const App: React.FC = () => {
   const eligibleCount = opportunities.filter(
     (o) => !o.dismissed && o.eligibilityStatus === 'eligible'
   ).length;
-  const reviewCount = opportunities.filter(
-    (o) => !o.dismissed && o.eligibilityStatus === 'needs_review'
-  ).length;
+  const reviewCount = IS_FASTAPI_MODE
+    ? reviewQueueItems.length
+    : opportunities.filter((o) => !o.dismissed && o.eligibilityStatus === 'needs_review').length;
   const trapsBlocked = trapResults.filter((t) => t.passed).length;
   const enabledSourcesCount = sources.filter((s) => s.enabled).length;
   const activeStageIndex = telemetry.currentStage
@@ -731,6 +803,7 @@ export const App: React.FC = () => {
             reviewQueue={opportunities.filter(
               (o) => !o.dismissed && o.eligibilityStatus === 'needs_review'
             )}
+            reviewQueueEntries={IS_FASTAPI_MODE ? reviewQueueItems : undefined}
             eligibleOpportunities={opportunities.filter(
               (o) => !o.dismissed && o.eligibilityStatus === 'eligible'
             )}
@@ -745,6 +818,7 @@ export const App: React.FC = () => {
             sources={sources}
             trapResults={trapResults}
             trapPackNotRunYet={trapPackNotRunYet}
+            coverage={coverage}
             isRunning={telemetry.state === 'running'}
             isKilled={telemetry.state === 'killed'}
             onToggleSource={handleToggleSource}
@@ -770,6 +844,7 @@ export const App: React.FC = () => {
             onChangeRunMode={(mode: RunMode) =>
               setTelemetry((t) => ({ ...t, runMode: mode }))
             }
+            onToggleKillSwitch={(nextOn) => void handleKillSwitch(nextOn)}
             onExportTrace={handleExportTrace}
           />
         )}

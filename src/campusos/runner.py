@@ -994,6 +994,100 @@ def _run_act_stage(
     return seq
 
 
+def _run_link_check_stage(
+    conn: sqlite3.Connection,
+    gw: Gateway,
+    run_id: int,
+    seq: int,
+    result: RunResult,
+    budget: Budget,
+    *,
+    candidate_ids: set[int] | None = None,
+) -> int:
+    """After decide and before act, verify apply_url on 'notify' matches."""
+    if gw._mode == "mock":
+        return seq
+
+    with conn:
+        conn.execute("UPDATE runs SET stage='link_check' WHERE id=?", (run_id,))
+    _audit(conn, run_id, seq := seq + 1, type="stage_start", stage="link_check")
+
+    where_cand = ""
+    params: tuple[Any, ...] = ()
+    if candidate_ids is not None:
+        if not candidate_ids:
+            _audit(conn, run_id, seq := seq + 1, type="stage_end", stage="link_check", result_summary="checked=0")
+            return seq
+        ph, p = _sql_in_placeholders(candidate_ids)
+        where_cand = f"AND o.id IN ({ph})"
+        params = tuple(p)
+
+    rows = conn.execute(
+        f"""SELECT DISTINCT o.id AS opp_id, o.apply_url
+            FROM matches m
+            JOIN opportunities o ON o.id = m.opportunity_id
+            WHERE m.decision = 'notify' {where_cand}""",
+        params,
+    ).fetchall()
+
+    checked = broken = 0
+    for row in rows:
+        if _kill_switch_active(conn):
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="link_check")
+            break
+        if budget.stop_reason:
+            result.stop_reason = budget.stop_reason
+            _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="link_check", reason=budget.stop_reason)
+            break
+
+        opp_id = int(row["opp_id"])
+        apply_url = str(row["apply_url"])
+        res = gw.check_link(apply_url, timeout=10)
+        if res.status == "kill_switch":
+            result.stop_reason = "kill_switch"
+            _audit(conn, run_id, seq := seq + 1, type="kill_switch", stage="link_check", opportunity_id=opp_id)
+            break
+        if res.status == "budget_exceeded":
+            result.stop_reason = res.error_detail or "budget_requests"
+            _audit(conn, run_id, seq := seq + 1, type="budget_exceeded", stage="link_check", reason=result.stop_reason)
+            break
+
+        checked += 1
+        if res.status == "ok":
+            with conn:
+                conn.execute(
+                    "INSERT INTO evidence (opportunity_id, kind, snippet, source_url) VALUES (?, 'link_check', ?, ?)",
+                    (opp_id, f"HTTP {res.http_status or 200} OK", apply_url),
+                )
+        else:
+            broken += 1
+            detail = (res.error_detail or f"HTTP {res.http_status}")[:500]
+            with conn:
+                conn.execute(
+                    "UPDATE matches SET decision='queue', decision_reason=? WHERE opportunity_id=? AND decision='notify'",
+                    (f"link_broken: {detail}", opp_id),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO review_queue (opportunity_id, run_id, reason, detail) VALUES (?, ?, 'link_broken', ?)",
+                    (opp_id, run_id, detail),
+                )
+                conn.execute(
+                    "INSERT INTO evidence (opportunity_id, kind, snippet, source_url) VALUES (?, 'link_check', ?, ?)",
+                    (opp_id, f"Broken link: {detail}"[:1000], apply_url),
+                )
+            _audit(
+                conn, run_id, seq := seq + 1, type="decision", stage="link_check",
+                opportunity_id=opp_id, decision="queue", reason="link_broken", result_summary=detail,
+            )
+
+    _audit(
+        conn, run_id, seq := seq + 1, type="stage_end", stage="link_check",
+        result_summary=f"checked={checked} broken={broken}",
+    )
+    return seq
+
+
 def _compute_coverage_stats(conn: sqlite3.Connection) -> tuple[int, dict[str, int]]:
     rows = conn.execute(
         "SELECT canonical_key, group_key, countries_json, remote_ok FROM opportunities WHERE removed_at IS NULL AND status != 'expired'"
@@ -1087,6 +1181,7 @@ def execute_run(
     replay_run: int | None = None,
     replay_run_id: int | None = None,
     provider: LLMProvider | None = None,
+    sources: list[str] | None = None,
 ) -> RunResult:
     """
     Execute the full pipeline and return a RunResult.
@@ -1171,9 +1266,14 @@ def execute_run(
                           OR (strftime('%s','now') - strftime('%s', last_ok_at)) >= interval_s)"""
             ).fetchall()
 
-        log.info("[run %d] plan: %d sources due", run_id, len(due_sources))
+        if sources:
+            allowed_names = {s.strip() for s in sources if s and s.strip()}
+            due_sources = [s for s in due_sources if s["name"] in allowed_names]
+
+        selected_names = [s["name"] for s in due_sources]
+        log.info("[run %d] plan: %d sources due; selected=%s", run_id, len(due_sources), selected_names)
         _audit(conn, run_id, seq := seq + 1, type="stage_end", stage="plan",
-               result_summary=f"{len(due_sources)} sources due")
+               result_summary=f"{len(due_sources)} sources due: {','.join(selected_names)}")
 
         with conn:
             conn.execute("UPDATE runs SET stage='fetch' WHERE id=?", (run_id,))
@@ -1544,6 +1644,10 @@ def execute_run(
         if not result.stop_reason:
             seq = _run_decide_stage(
                 conn, run_id, seq, result, budget, candidate_ids=candidate_opp_ids
+            )
+        if not result.stop_reason:
+            seq = _run_link_check_stage(
+                conn, gw, run_id, seq, result, budget, candidate_ids=candidate_opp_ids
             )
 
         after_dedup_count, by_region_map = _compute_coverage_stats(conn)

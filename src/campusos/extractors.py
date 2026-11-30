@@ -282,6 +282,18 @@ class RulesExtractor:
                 evidence["experience_verbatim"] = snippet[:300]
                 break
 
+        # 2b. Seniority from experience when title gave 'unknown'
+        if res.seniority == "unknown" and res.min_experience_yrs is not None:
+            if res.min_experience_yrs <= 1.0:
+                res.seniority = "entry"
+            elif res.min_experience_yrs <= 5.0:
+                res.seniority = "mid"
+            else:
+                res.seniority = "senior"
+            exp_sentence = evidence.get("experience_verbatim", f"{res.min_experience_yrs} years experience")
+            evidence["seniority_rule"] = exp_sentence[:300]
+            evidence["seniority"] = exp_sentence[:300]
+
         # 3. Education (exclude preferred/a plus/nice to have/desirable; "X or Y" keeps lowest)
         edu_patterns = [
             (r"\b(High School|Secondary)\b", "high_school", 0),

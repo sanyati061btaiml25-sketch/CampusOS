@@ -302,7 +302,7 @@ export function mapApiOpportunityToUi(item: ApiOpportunityItem): Opportunity {
     id: String(item.id),
     canonicalKey: `${item.source?.name || 'source'}:${item.id}`,
     title: item.title,
-    company: item.company,
+    company: item.company || item.source?.name || 'Unknown',
     companyTagline: `${item.source?.platform || 'official'} · ${city}`,
     opportunityType: empType,
     durationLabel: empType === 'Internship' ? 'Internship' : 'Full-Time',
