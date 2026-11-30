@@ -32,6 +32,21 @@ const STAGES: Array<{ key: AgentStage; label: string }> = [
   { key: 'report', label: '10. Report' },
 ];
 
+function formatIstTime(raw: string): string {
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour12: true,
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }) + ' IST';
+}
+
 export const AuditTraceView: React.FC<Props> = ({
   telemetry,
   events,
@@ -155,7 +170,7 @@ export const AuditTraceView: React.FC<Props> = ({
           </div>
           <div className="fact-box">
             <div className="fact-label">Daemon Heartbeat</div>
-            <div className="fact-val mono">{telemetry.heartbeatAt || '—'}</div>
+            <div className="fact-val mono">{formatIstTime(telemetry.heartbeatAt)}</div>
           </div>
         </div>
 

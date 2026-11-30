@@ -810,7 +810,7 @@ export async function runMockAutonomousPipeline(
         id: `dig-${Date.now()}`,
         runId,
         sentAt: nowIstString(),
-        recipient: 'aarav.sandbox@campusos.local',
+        recipient: 'sandbox@campusos.local',
         subject: `CampusOS Digest (${runId}): +${discoveredList.length} New · ${pool.length} Eligible`,
         newCount: discoveredList.length,
         urgentCount: pool.filter((o) => o.deadline && o.deadline <= '2026-12-02').length,
@@ -827,7 +827,7 @@ export async function runMockAutonomousPipeline(
         kind: 'gateway_call',
         toolName: 'gateway.send_sandbox_digest',
         summary: 'Sent digest to sandbox inbox & refreshed .ics calendar reminders',
-        detail: 'Whitelisted recipient aarav.sandbox@campusos.local. Never auto-applied.',
+        detail: 'Whitelisted recipient sandbox@campusos.local. Never auto-applied.',
         allowlisted: true,
       });
     }

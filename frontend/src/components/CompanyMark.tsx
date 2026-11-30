@@ -13,40 +13,12 @@ export const CompanyMark: React.FC<Props> = ({ company, size = 48 }) => {
   const key = company.toLowerCase();
 
   const renderGlyph = () => {
-    if (key.includes('razorpay')) {
-      return (
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
-          <path d="M14.5 3L7 14.2h5.2L9.5 21L17 9.8h-5.2L14.5 3Z" fill="#072654" />
-          <path d="M15.8 7.5L13 11.8h3.5l-2.3 5.2" stroke="#2563EB" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      );
-    }
-    if (key.includes('sarvam')) {
-      return (
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
-          <circle cx="12" cy="12" r="8" stroke="#1E1B4B" strokeWidth="1.8" />
-          <path d="M7.5 13c1.5-3 3.2-3 4.5 0s3 3 4.5 0" stroke="#4F46E5" strokeWidth="1.8" strokeLinecap="round" />
-        </svg>
-      );
-    }
     if (key.includes('postman')) {
       return (
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
           <circle cx="12" cy="12" r="8.5" stroke="#EA580C" strokeWidth="1.8" />
           <circle cx="12" cy="12" r="3" fill="#EA580C" />
           <path d="M12 3.5v3M19 15l-2.6-1.5" stroke="#EA580C" strokeWidth="1.7" strokeLinecap="round" />
-        </svg>
-      );
-    }
-    if (key.includes('swiggy')) {
-      return (
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
-          <path
-            d="M12 3.2c-3.9 0-7 3-7 6.8 0 4.8 7 10.8 7 10.8s7-6 7-10.8c0-3.8-3.1-6.8-7-6.8Z"
-            stroke="#EA580C"
-            strokeWidth="1.8"
-          />
-          <path d="M9.5 10.2h5M12 7.8v4.8" stroke="#EA580C" strokeWidth="1.7" strokeLinecap="round" />
         </svg>
       );
     }
@@ -123,13 +95,6 @@ export const CompanyMark: React.FC<Props> = ({ company, size = 48 }) => {
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
           <path d="M12 3.5L19 6.5v5.5c0 4.5-3 7.5-7 8.8-4-1.3-7-4.3-7-8.8V6.5l7-3Z" stroke="#0F172A" strokeWidth="1.8" />
           <path d="M9.5 12h5" stroke="#0F172A" strokeWidth="1.8" strokeLinecap="round" />
-        </svg>
-      );
-    }
-    if (key.includes('cloudfleet')) {
-      return (
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
-          <path d="M7.5 17h9a3.5 3.5 0 0 0 .4-7A5 5 0 0 0 7.2 8.8 3.8 3.8 0 0 0 7.5 17Z" stroke="#475569" strokeWidth="1.8" strokeLinejoin="round" />
         </svg>
       );
     }
