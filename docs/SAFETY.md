@@ -115,3 +115,14 @@ When an enforced cap is hit the run ends with `state='stopped'`, `runs.used_requ
 | Full page HTML | ❌ never | ❌ never |
 | User PII | ❌ only synthetic profiles | ❌ never |
 | LLM prompts | 📋 planned (≤ 500 char summary in events) | ❌ never |
+
+---
+
+## Bonus Criteria Mapping (Code & Tests)
+
+| Bonus Item | Enforcing Code | Enforcing Tests |
+|---|---|---|
+| **Guardrails** | `src/campusos/gateway.py` (`Gateway.fetch`, `Gateway.check_link`, host allowlist, `Budget`), `src/campusos/sanitize.py` (`sanitize_html`, `strip_invisible`), `src/campusos/extract_schema.py` (`validate`), `src/campusos/verifier.py` (`verify`) | `tests/test_batch4_integration.py::test_detail_fetch_blocked_non_allowlisted_host`, `tests/test_pipeline.py::test_budget_exceeded`, `tests/test_pipeline.py::test_budget_exhaustion_inside_gateway`, `tests/test_sanitize.py`, `tests/test_extract_schema.py`, `tests/test_verifier.py` |
+| **Live Monitoring** | `src/campusos/daemon.py` (`run_daemon` 5 s `daemon_status` heartbeat thread), `src/campusos/api.py` (`h_status`, `h_events`, `h_coverage`) | `tests/test_pipeline.py::test_heartbeat_background_thread_during_run`, `tests/test_api.py::test_status_shape`, `tests/test_api.py::test_status_daemon_not_alive_without_heartbeat`, `tests/test_api.py::test_status_and_run_detail_budget_caps_with_run` |
+| **Kill Switch** | `src/campusos/gateway.py` (`_kill_switch_active` checking `settings.kill_switch` and `KILL_FILE`), `src/campusos/runner.py` (`execute_run`, `_run_link_check_stage`), `src/campusos/daemon.py` (`run_daemon`), `src/campusos/api.py` (`h_kill_switch`) | `tests/test_pipeline.py::test_runner_respects_kill_switch`, `tests/test_pipeline.py::test_kill_switch_mid_run`, `tests/test_pipeline.py::test_kill_switch_inside_fetch_calls`, `tests/test_pipeline.py::test_api_post_kill_switch`, `tests/test_batch4_integration.py::test_kill_switch_during_extract_no_crash`, `tests/test_api.py::test_kill_switch_on_true`, `tests/test_api.py::test_kill_switch_on_false`, `tests/test_api.py::test_status_kill_switch_true_when_file_exists`, `tests/test_api.py::test_run_request_409_when_kill_switch_on` |
+| **Audit Trail** | `src/campusos/runner.py` (append-only `events` table + `traces/run_<id>.jsonl` mirror with secret redaction), `src/campusos/api.py` (`h_events`, `h_settings` secret filtering) | `tests/test_batch4_integration.py::test_trace_file_exists_one_line_per_event`, `tests/test_batch4_integration.py::test_api_key_never_appears_in_events_traces_db`, `tests/test_api.py::test_events_defaults_to_latest_run`, `tests/test_api.py::test_settings_no_secrets_exposed` |
