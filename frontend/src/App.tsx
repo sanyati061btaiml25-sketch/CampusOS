@@ -24,6 +24,7 @@ import {
 } from './data/mockData';
 import { importTeammateOpportunitiesJson } from './services/importer';
 import {
+  API_BASE_URL,
   applyOpportunityFilters,
   createEmptyFilters,
   DEFAULT_RUN_MODE,
@@ -37,6 +38,7 @@ import {
   getApiSources,
   getApiStatus,
   getApiTrapPack,
+  IS_DEMO_MODE,
   IS_FASTAPI_MODE,
   mapApiOpportunityToUi,
   nowIstString,
@@ -73,31 +75,63 @@ const PIPELINE_STAGES: AgentStage[] = [
   'report',
 ];
 
+const EMPTY_PROFILE: StudentProfile = {
+  name: '',
+  degree: '',
+  discipline: '',
+  graduationYear: 0,
+  cgpa: 0,
+  skills: [],
+  preferredRoles: [],
+  preferredLocations: [],
+  minStipendMonthlyInr: 0,
+  draftConsent: false,
+};
+
+function formatEndpointError(endpoint: string, reason: unknown): string {
+  if (reason instanceof ApiClientError) {
+    return `${endpoint} returned HTTP ${reason.status}: ${reason.detail}`;
+  }
+  return `${endpoint} failed: ${reason instanceof Error ? reason.message : 'Unknown error'}`;
+}
+
 export const App: React.FC = () => {
-  const [profile, setProfile] = useState<StudentProfile>(DEFAULT_PROFILE);
+  const [profile, setProfile] = useState<StudentProfile>(() =>
+    IS_DEMO_MODE ? DEFAULT_PROFILE : EMPTY_PROFILE
+  );
+  const [profileLoaded, setProfileLoaded] = useState<boolean>(IS_DEMO_MODE);
   const [profileId, setProfileId] = useState<number | string>(1);
   const [sources, setSources] = useState<SourceFeed[]>(() =>
-    IS_FASTAPI_MODE ? [] : INITIAL_SOURCES
+    IS_DEMO_MODE ? INITIAL_SOURCES : []
   );
   const [opportunities, setOpportunities] = useState<Opportunity[]>(() =>
-    IS_FASTAPI_MODE ? [] : buildInitialOpportunities(DEFAULT_PROFILE)
+    IS_DEMO_MODE ? buildInitialOpportunities(DEFAULT_PROFILE) : []
   );
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>(() =>
-    IS_FASTAPI_MODE ? [] : INITIAL_AUDIT_EVENTS
+    IS_DEMO_MODE ? INITIAL_AUDIT_EVENTS : []
   );
   const [digests, setDigests] = useState<SandboxDigestMessage[]>(() =>
-    IS_FASTAPI_MODE ? [] : INITIAL_DIGESTS
+    IS_DEMO_MODE ? INITIAL_DIGESTS : []
   );
   const [trapResults, setTrapResults] = useState<TrapPackResult[]>(() =>
-    IS_FASTAPI_MODE ? [] : INITIAL_TRAP_PACK_RESULTS
+    IS_DEMO_MODE ? INITIAL_TRAP_PACK_RESULTS : []
   );
   const [reviewQueueItems, setReviewQueueItems] = useState<ReviewQueueEntry[]>([]);
   const [coverage, setCoverage] = useState<CoverageFunnelData | null>(null);
   const [trapPackNotRunYet, setTrapPackNotRunYet] = useState(false);
+  const [apiUnreachable, setApiUnreachable] = useState(false);
+  const [endpointErrors, setEndpointErrors] = useState<{
+    opportunities?: string | null;
+    inbox?: string | null;
+    sources?: string | null;
+    traps?: string | null;
+    audit?: string | null;
+    profile?: string | null;
+  }>({});
   const [apiError, setApiError] = useState<string | null>(null);
   const [filters, setFilters] = useState<OpportunityFilters>(createEmptyFilters());
   const [selectedId, setSelectedId] = useState<string | null>(() => {
-    if (IS_FASTAPI_MODE) return null;
+    if (!IS_DEMO_MODE) return null;
     const initial = buildInitialOpportunities(DEFAULT_PROFILE);
     return initial[0]?.id ?? null;
   });
@@ -105,24 +139,24 @@ export const App: React.FC = () => {
   const [importModalOpen, setImportModalOpen] = useState(false);
 
   const [telemetry, setTelemetry] = useState<RunTelemetry>({
-    runId: 'run-0',
+    runId: IS_DEMO_MODE ? 'run-0' : '',
     state: 'idle',
     runMode: DEFAULT_RUN_MODE,
     currentStage: null,
     progressPct: 0,
     startedAt: null,
     finishedAt: null,
-    heartbeatAt: nowIstString(),
+    heartbeatAt: IS_DEMO_MODE ? nowIstString() : '',
     requestsUsed: 0,
-    requestsLimit: 50,
+    requestsLimit: IS_DEMO_MODE ? 50 : 0,
     tokensUsed: 0,
-    tokensLimit: 25000,
+    tokensLimit: IS_DEMO_MODE ? 25000 : 0,
     estimatedCostUsd: 0,
-    costLimitUsd: 0.25,
+    costLimitUsd: IS_DEMO_MODE ? 0.25 : 0,
     elapsedSeconds: 0,
-    timeLimitSeconds: 60,
-    nextScheduledInMinutes: 15,
-    schedulerEnabled: true,
+    timeLimitSeconds: IS_DEMO_MODE ? 60 : 0,
+    nextScheduledInMinutes: 0,
+    schedulerEnabled: IS_DEMO_MODE,
     activeSourceName: null,
     newCount: 0,
     dedupedCount: 0,
@@ -136,64 +170,98 @@ export const App: React.FC = () => {
   const lastEventSeqRef = useRef(0);
 
   const loadFastApiData = async () => {
+    let statusRes;
     try {
-      const [statusRes, oppsRes, sourcesRes, trapRes, profilesRes, reviewRes, actionsRes, covRes] =
-        await Promise.all([
-          getApiStatus(),
-          getApiOpportunities({ limit: 200, offset: 0 }),
-          getApiSources(),
-          getApiTrapPack(),
-          getApiProfiles(),
-          getApiReviewQueue(false),
-          getApiActions(),
-          getApiCoverage(),
-        ]);
+      statusRes = await getApiStatus();
+    } catch (err) {
+      if (!(err instanceof ApiClientError)) {
+        setApiUnreachable(true);
+        setOpportunities([]);
+        setSources([]);
+        setReviewQueueItems([]);
+        setDigests([]);
+        setTrapResults([]);
+        setAuditEvents([]);
+        setCoverage(null);
+        setProfileLoaded(false);
+        return;
+      }
+      setApiUnreachable(false);
+      setApiError(formatEndpointError('/api/status', err));
+      return;
+    }
 
-      setApiError(null);
-      const latestRun = statusRes.latest_run;
-      const stageIdx = latestRun?.stage ? PIPELINE_STAGES.indexOf(latestRun.stage) : -1;
-      const mappedState: RunTelemetry['state'] = statusRes.kill_switch
-        ? 'killed'
-        : latestRun?.state === 'running'
-        ? 'running'
-        : latestRun?.state === 'done'
-        ? 'completed'
-        : latestRun?.state === 'stopped'
-        ? 'killed'
-        : latestRun?.state === 'failed'
-        ? 'error'
-        : 'idle';
+    setApiUnreachable(false);
+    setApiError(null);
 
-      setTelemetry((prev) => ({
-        ...prev,
-        runId: latestRun ? `run-${latestRun.id}` : prev.runId,
-        runMode: statusRes.mode || prev.runMode,
-        state: mappedState,
-        currentStage: latestRun?.stage ?? null,
-        progressPct:
-          mappedState === 'completed'
-            ? 100
-            : stageIdx >= 0
-            ? Math.round(((stageIdx + 1) / PIPELINE_STAGES.length) * 100)
-            : 0,
-        heartbeatAt: statusRes.daemon?.heartbeat_at || nowIstString(),
-        requestsUsed: statusRes.budget?.used_requests ?? 0,
-        requestsLimit: statusRes.budget?.caps?.requests ?? prev.requestsLimit,
-        tokensUsed: statusRes.budget?.used_tokens ?? 0,
-        tokensLimit: statusRes.budget?.caps?.tokens ?? prev.tokensLimit,
-        estimatedCostUsd: statusRes.budget?.used_usd ?? 0,
-        costLimitUsd: statusRes.budget?.caps?.usd ?? prev.costLimitUsd,
-        timeLimitSeconds: statusRes.budget?.caps?.seconds ?? prev.timeLimitSeconds,
-        killSwitchDbFlag: statusRes.kill_switch,
-        killSwitchFileFlag: statusRes.kill_switch,
-      }));
+    const latestRun = statusRes.latest_run;
+    const stageIdx = latestRun?.stage ? PIPELINE_STAGES.indexOf(latestRun.stage) : -1;
+    const mappedState: RunTelemetry['state'] = statusRes.kill_switch
+      ? 'killed'
+      : latestRun?.state === 'running'
+      ? 'running'
+      : latestRun?.state === 'done'
+      ? 'completed'
+      : latestRun?.state === 'stopped'
+      ? 'killed'
+      : latestRun?.state === 'failed'
+      ? 'error'
+      : 'idle';
 
-      const mappedOpps = oppsRes.items.map(mapApiOpportunityToUi);
+    setTelemetry((prev) => ({
+      ...prev,
+      runId: latestRun ? `run_${latestRun.id}` : '',
+      runMode: statusRes.mode,
+      state: mappedState,
+      currentStage: latestRun?.stage ?? null,
+      progressPct:
+        mappedState === 'completed'
+          ? 100
+          : stageIdx >= 0
+          ? Math.round(((stageIdx + 1) / PIPELINE_STAGES.length) * 100)
+          : 0,
+      heartbeatAt: statusRes.daemon?.heartbeat_at || '',
+      requestsUsed: statusRes.budget?.used_requests ?? 0,
+      requestsLimit: statusRes.budget?.caps?.requests ?? 0,
+      tokensUsed: statusRes.budget?.used_tokens ?? 0,
+      tokensLimit: statusRes.budget?.caps?.tokens ?? 0,
+      estimatedCostUsd: statusRes.budget?.used_usd ?? 0,
+      costLimitUsd: statusRes.budget?.caps?.usd ?? 0,
+      timeLimitSeconds: statusRes.budget?.caps?.seconds ?? 0,
+      killSwitchDbFlag: statusRes.kill_switch,
+      killSwitchFileFlag: statusRes.kill_switch,
+    }));
+
+    const [oppsSettled, sourcesSettled, trapSettled, profilesSettled, reviewSettled, actionsSettled, covSettled, evtsSettled] =
+      await Promise.allSettled([
+        getApiOpportunities({ limit: 200, offset: 0 }),
+        getApiSources(),
+        getApiTrapPack(),
+        getApiProfiles(),
+        getApiReviewQueue(false),
+        getApiActions(),
+        getApiCoverage(),
+        getApiEvents({
+          run_id: latestRun?.id,
+          after_seq: lastEventSeqRef.current,
+          limit: 100,
+        }),
+      ]);
+
+    const nextErrs: typeof endpointErrors = {};
+
+    if (oppsSettled.status === 'fulfilled') {
+      const mappedOpps = oppsSettled.value.items.map(mapApiOpportunityToUi);
       setOpportunities(mappedOpps);
       setSelectedId((cur) => cur ?? mappedOpps[0]?.id ?? null);
+    } else {
+      nextErrs.opportunities = formatEndpointError('/api/opportunities', oppsSettled.reason);
+      setOpportunities([]);
+    }
 
+    if (sourcesSettled.status === 'fulfilled') {
       setSources(
-        sourcesRes.items.map((s) => ({
+        sourcesSettled.value.items.map((s) => ({
           id: String(s.id),
           name: s.name,
           type: 'Official API',
@@ -208,7 +276,13 @@ export const App: React.FC = () => {
           robotsAllowed: true,
         }))
       );
+    } else {
+      nextErrs.sources = formatEndpointError('/api/sources', sourcesSettled.reason);
+      setSources([]);
+    }
 
+    if (trapSettled.status === 'fulfilled') {
+      const trapRes = trapSettled.value;
       if (trapRes.notRunYet) {
         setTrapPackNotRunYet(true);
         setTrapResults([]);
@@ -223,30 +297,43 @@ export const App: React.FC = () => {
             expectedOutcome: c.expected,
             actualOutcome: c.actual,
             passed: c.passed,
-            checkedAt: trapRes.generated_at || nowIstString(),
-            lastRunAt: trapRes.generated_at || nowIstString(),
+            checkedAt: trapRes.generated_at || '',
+            lastRunAt: trapRes.generated_at || '',
           }))
         );
       }
+    } else {
+      nextErrs.traps = formatEndpointError('/api/trap-pack', trapSettled.reason);
+      setTrapResults([]);
+    }
 
-      const firstProf = profilesRes.items[0];
+    if (profilesSettled.status === 'fulfilled') {
+      const firstProf = profilesSettled.value.items[0];
       if (firstProf) {
+        setProfileLoaded(true);
         if (firstProf.id != null) setProfileId(firstProf.id as number);
         setProfile((prev) => ({
           ...prev,
-          name: String(firstProf.label ?? prev.name),
-          degree: String(firstProf.education_level ?? prev.degree),
-          discipline: String(firstProf.education_field ?? prev.discipline),
-          graduationYear: Number(firstProf.graduation_year ?? prev.graduationYear),
-          skills: Array.isArray(firstProf.skills) ? (firstProf.skills as string[]) : prev.skills,
+          name: String(firstProf.label ?? ''),
+          degree: String(firstProf.education_level ?? ''),
+          discipline: String(firstProf.education_field ?? ''),
+          graduationYear: Number(firstProf.graduation_year ?? 0),
+          skills: Array.isArray(firstProf.skills) ? (firstProf.skills as string[]) : [],
           preferredLocations: Array.isArray(firstProf.preferred_locations)
             ? (firstProf.preferred_locations as string[])
-            : prev.preferredLocations,
+            : [],
         }));
+      } else {
+        setProfileLoaded(false);
       }
+    } else {
+      nextErrs.profile = formatEndpointError('/api/profiles', profilesSettled.reason);
+      setProfileLoaded(false);
+    }
 
+    if (reviewSettled.status === 'fulfilled') {
       setReviewQueueItems(
-        (reviewRes.items || []).map((r) => ({
+        (reviewSettled.value.items || []).map((r) => ({
           id: String(r.id),
           opportunityId: r.opportunity?.id != null ? String(r.opportunity.id) : '',
           title: r.opportunity?.title || 'Opportunity',
@@ -258,8 +345,17 @@ export const App: React.FC = () => {
           createdAt: r.created_at,
         }))
       );
+    } else {
+      nextErrs.inbox = formatEndpointError('/api/review-queue', reviewSettled.reason);
+      setReviewQueueItems([]);
+    }
 
-      const digestActions = (actionsRes.items || []).filter((a) => a.type === 'digest');
+    if (actionsSettled.status === 'fulfilled') {
+      const digestActions = (actionsSettled.value.items || []).filter((a) => a.type === 'digest');
+      const rvTotal =
+        reviewSettled.status === 'fulfilled'
+          ? reviewSettled.value.total ?? reviewSettled.value.items?.length ?? 0
+          : 0;
       setDigests(
         digestActions.map((a) => ({
           id: `action-${a.id}`,
@@ -270,14 +366,20 @@ export const App: React.FC = () => {
           eligibleCount: 0,
           newCount: 0,
           urgentCount: 0,
-          reviewCount: reviewRes.total ?? reviewRes.items?.length ?? 0,
+          reviewCount: rvTotal,
           actionId: a.id,
           fileUrl: getActionFileUrl(a.id),
           payloadRef: a.payload_ref ?? a.target,
           highlights: [],
         }))
       );
+    } else {
+      nextErrs.inbox = nextErrs.inbox || formatEndpointError('/api/actions', actionsSettled.reason);
+      setDigests([]);
+    }
 
+    if (covSettled.status === 'fulfilled') {
+      const covRes = covSettled.value;
       if (covRes && (covRes.listings_found != null || covRes.coverage != null)) {
         const covObj = (covRes.coverage as Record<string, unknown> | undefined) ?? covRes;
         setCoverage({
@@ -293,18 +395,20 @@ export const App: React.FC = () => {
           notCoveredNote:
             typeof covObj.not_covered_note === 'string' ? covObj.not_covered_note : undefined,
         });
+      } else {
+        setCoverage(null);
       }
+    } else {
+      setCoverage(null);
+    }
 
-      const evtsRes = await getApiEvents({
-        run_id: latestRun?.id,
-        after_seq: lastEventSeqRef.current,
-        limit: 100,
-      });
+    if (evtsSettled.status === 'fulfilled') {
+      const evtsRes = evtsSettled.value;
       if (evtsRes.items.length > 0) {
         lastEventSeqRef.current = evtsRes.items[evtsRes.items.length - 1].seq;
         const mappedEvts: AuditEvent[] = evtsRes.items.map((e) => ({
           id: `evt-${latestRun?.id ?? 0}-${e.seq}`,
-          runId: latestRun ? `run-${latestRun.id}` : 'run-0',
+          runId: latestRun ? `run_${latestRun.id}` : '',
           timestamp: e.ts,
           stage: (e.stage as AuditEvent['stage']) || 'scheduler',
           kind:
@@ -325,15 +429,11 @@ export const App: React.FC = () => {
           return fresh.length > 0 ? [...fresh, ...prev] : prev;
         });
       }
-    } catch (err) {
-      const msg =
-        err instanceof ApiClientError
-          ? `${err.code}: ${err.detail}`
-          : err instanceof Error
-          ? err.message
-          : 'Unable to reach FastAPI backend on http://localhost:8000';
-      setApiError(msg);
+    } else {
+      nextErrs.audit = formatEndpointError('/api/events', evtsSettled.reason);
     }
+
+    setEndpointErrors(nextErrs);
   };
 
   useEffect(() => {
@@ -623,7 +723,33 @@ export const App: React.FC = () => {
         onOpenImport={() => setImportModalOpen(true)}
       />
       <div className="app-shell">
-        {apiError && (
+        {IS_DEMO_MODE && (
+          <div
+            className="banner banner-killed"
+            style={{
+              background: '#b91c1c',
+              color: '#ffffff',
+              borderColor: '#991b1b',
+              fontWeight: 700,
+              textAlign: 'center',
+            }}
+          >
+            DEMO DATA: sample content, not produced by the agent
+          </div>
+        )}
+        {!IS_DEMO_MODE && apiUnreachable && (
+          <div
+            className="banner banner-killed"
+            style={{
+              width: '100%',
+              fontWeight: 600,
+            }}
+          >
+            Cannot reach the CampusOS API at <code>{API_BASE_URL}</code>. Start it with:{' '}
+            <code>python -m campusos.api</code>
+          </div>
+        )}
+        {apiError && !apiUnreachable && (
           <div className="banner banner-killed" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>
               <strong>Backend API notice:</strong> {apiError}
@@ -647,7 +773,7 @@ export const App: React.FC = () => {
                 : 'Candidate Profile & Eligibility'}
             </h1>
             <p className="workspace-subheading">
-              Curated from official university placement feeds, screened for scam traps, and ranked for your profile.
+              Public job boards (Greenhouse, Lever, Himalayas), verified and ranked. CampusOS never applies on your behalf.
             </p>
           </div>
           {activeTab === 'opps' && (
@@ -684,17 +810,17 @@ export const App: React.FC = () => {
         <div className="kpi-card">
           <span className="kpi-label">Safety &amp; Traps Blocked</span>
           <span className="kpi-value">
-            {trapsBlocked}/{trapResults.length} · {enabledSourcesCount} feeds
+            {trapResults.length > 0 ? `${trapsBlocked}/${trapResults.length}` : 'Not run'} · {enabledSourcesCount} feeds
           </span>
         </div>
         <div className="pipeline-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span className="kpi-label">
-              11-Stage Pipeline{' '}
-              {telemetry.currentStage ? `· ${telemetry.currentStage.toUpperCase()}` : '· Ready'}
+              Pipeline{' '}
+              {telemetry.currentStage ? `· ${telemetry.currentStage.toUpperCase()}` : telemetry.runId ? '· Ready' : '· No runs yet'}
             </span>
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              {telemetry.progressPct}%
+              {telemetry.runId ? telemetry.state.toUpperCase() : 'IDLE'}
             </span>
           </div>
           <div className="pipeline-stages">
@@ -726,9 +852,15 @@ export const App: React.FC = () => {
             />
 
             <div className="opp-list">
-              {filteredOpps.length === 0 ? (
+              {!IS_DEMO_MODE && endpointErrors.opportunities ? (
+                <div className="banner banner-killed">
+                  <strong>Opportunities endpoint error:</strong> {endpointErrors.opportunities}
+                </div>
+              ) : filteredOpps.length === 0 ? (
                 <div className="panel" style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>
-                  No opportunities match the active filters.
+                  {opportunities.length === 0
+                    ? 'No opportunities yet. Run: python -m campusos.daemon --mock --once'
+                    : 'No opportunities match the active filters.'}
                 </div>
               ) : (
                 filteredOpps.map((opp) => (
@@ -807,6 +939,7 @@ export const App: React.FC = () => {
             eligibleOpportunities={opportunities.filter(
               (o) => !o.dismissed && o.eligibilityStatus === 'eligible'
             )}
+            error={!IS_DEMO_MODE ? endpointErrors.inbox : null}
             onApproveReviewItem={handleApproveReviewItem}
             onDismissReviewItem={handleDismissReviewItem}
             onInspectOpportunity={handleInspectOpportunity}
@@ -819,6 +952,9 @@ export const App: React.FC = () => {
             trapResults={trapResults}
             trapPackNotRunYet={trapPackNotRunYet}
             coverage={coverage}
+            isDemoMode={IS_DEMO_MODE}
+            sourcesError={!IS_DEMO_MODE ? endpointErrors.sources : null}
+            trapPackError={!IS_DEMO_MODE ? endpointErrors.traps : null}
             isRunning={telemetry.state === 'running'}
             isKilled={telemetry.state === 'killed'}
             onToggleSource={handleToggleSource}
@@ -841,6 +977,8 @@ export const App: React.FC = () => {
           <AuditTraceView
             telemetry={telemetry}
             events={auditEvents}
+            isDemoMode={IS_DEMO_MODE}
+            error={!IS_DEMO_MODE ? endpointErrors.audit : null}
             onChangeRunMode={(mode: RunMode) =>
               setTelemetry((t) => ({ ...t, runMode: mode }))
             }
@@ -850,7 +988,12 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === 'profile' && (
-          <ProfileView profile={profile} onSaveProfile={handleSaveProfile} />
+          <ProfileView
+            profile={profile}
+            isLoaded={profileLoaded}
+            error={!IS_DEMO_MODE ? endpointErrors.profile : null}
+            onSaveProfile={handleSaveProfile}
+          />
         )}
       </main>
 

@@ -1,17 +1,23 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Plus, UserCheck, X } from 'lucide-react';
 import { StudentProfile } from '../types';
 
 interface Props {
   profile: StudentProfile;
+  isLoaded?: boolean;
+  error?: string | null;
   onSaveProfile: (updated: StudentProfile) => void;
 }
 
-export const ProfileView: React.FC<Props> = ({ profile, onSaveProfile }) => {
+export const ProfileView: React.FC<Props> = ({ profile, isLoaded = true, error = null, onSaveProfile }) => {
   const [draft, setDraft] = useState<StudentProfile>(profile);
   const [skillInput, setSkillInput] = useState('');
   const [locInput, setLocInput] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setDraft(profile);
+  }, [profile]);
 
   const addSkill = () => {
     const clean = skillInput.trim();
@@ -81,6 +87,18 @@ export const ProfileView: React.FC<Props> = ({ profile, onSaveProfile }) => {
           Save & Re-Score Opportunities
         </button>
       </div>
+
+      {error && (
+        <div className="banner banner-killed" style={{ marginBottom: 14 }}>
+          <strong>Profile endpoint error:</strong> {error}
+        </div>
+      )}
+
+      {!isLoaded && !error && (
+        <div className="banner" style={{ marginBottom: 14 }}>
+          No profile loaded from <code>/api/profiles</code> yet.
+        </div>
+      )}
 
       {savedNotice && (
         <div

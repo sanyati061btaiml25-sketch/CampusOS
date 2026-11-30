@@ -16,11 +16,15 @@ import {
 export const API_BASE_URL =
   import.meta.env.VITE_API_URL ||
   import.meta.env.VITE_API_BASE_URL ||
-  'http://localhost:8000';
+  'http://127.0.0.1:8000';
 
-export const IS_FASTAPI_MODE = import.meta.env.VITE_API_MODE === 'fastapi';
+export const IS_DEMO_MODE =
+  import.meta.env.VITE_DEMO === '1' ||
+  (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1');
 
-export const DEFAULT_RUN_MODE: RunMode = IS_FASTAPI_MODE ? 'live' : 'mock';
+export const IS_FASTAPI_MODE = !IS_DEMO_MODE;
+
+export const DEFAULT_RUN_MODE: RunMode = IS_DEMO_MODE ? 'mock' : 'live';
 
 /**
  * Prevents javascript:/data: URL XSS attacks from untrusted scraped links.
