@@ -115,7 +115,7 @@ export const SandboxInboxView: React.FC<Props> = ({
                     style={{ height: 34 }}
                     onClick={() => onApproveReviewItem(item.id)}
                   >
-                    <CheckCircle2 size={14} /> Verify &amp; Approve
+                    <CheckCircle2 size={14} /> Accept
                   </button>
                   <button
                     className="btn btn-ghost"
@@ -183,7 +183,7 @@ export const SandboxInboxView: React.FC<Props> = ({
                     style={{ height: 34 }}
                     onClick={() => onApproveReviewItem(opp.id)}
                   >
-                    <CheckCircle2 size={14} /> Verify &amp; Approve
+                    <CheckCircle2 size={14} /> Accept
                   </button>
                   <button
                     className="btn btn-ghost"

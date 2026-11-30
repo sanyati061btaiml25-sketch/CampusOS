@@ -59,7 +59,8 @@ Thumbs.db
 .idea/
 *.iml
 
-# ── Packaging / Archives ──────────────────────────────────────────────────────
+# ── Packaging / Archives / Local check scripts ────────────────────────────────
+check_run.py
 create_zip.py
 make_zip.py
 *.zip
