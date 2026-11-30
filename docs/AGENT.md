@@ -2,9 +2,27 @@
 
 ## Overview
 
-CampusOS is an **autonomous opportunity-finding agent**. It watches public job boards, deduplicates listings by content hash, verifies listings, matches and scores them against profiles, routes ambiguous items for review, and writes local digest and calendar reminder files.
+CampusOS is an **autonomous opportunity-finding agent** entered in the **Open Track** (`.agentware.toml`: `track = "open"`). It watches public job boards, deduplicates listings by content hash, verifies listings, matches and scores them against profiles, routes ambiguous items for review, checks notify links, and writes local digest and calendar reminder files.
 
 **It never auto-applies.**
+
+- **Models used:** None by default (`llm_provider=none`; deterministic rules-based extraction via `RulesExtractor`). An optional tool-less LLM provider (`LLMExtractor` via `Gateway.post_json`) can be enabled in settings/env (`settings.llm_model`, no hard-coded default).
+- **AI tools used to build it:** Coding and agentic assistants (Claude, Gemini, Codex) were used for implementation, code review, and test authoring; all behavior is verified by deterministic `pytest` suites and the Trap Pack grader.
+
+---
+
+## Scoring Weights (`src/campusos/matcher.py`)
+
+Eligible matches are scored on a `0.0–1.0` scale using `SCORE_WEIGHTS` in `src/campusos/matcher.py` (summing to `1.0`):
+
+| Signal | Constant | Weight |
+|---|---|---|
+| Skills overlap | `W_SKILLS` | `0.35` |
+| Role keyword match | `W_ROLE_KEYWORDS` | `0.20` |
+| Seniority fit | `W_SENIORITY_FIT` | `0.15` |
+| Location / remote fit | `W_LOCATION_FIT` | `0.10` |
+| Deadline urgency / presence | `W_DEADLINE` | `0.10` |
+| Source & extraction confidence | `W_CONFIDENCE` | `0.10` |
 
 ---
 
@@ -69,6 +87,11 @@ scheduler tick  (daemon.py – every interval_s seconds)
            │          • Respects notify_threshold (0.55) and max_notify_per_run (10)
            │          • Backs off already-notified items unless key fields changed
            │
+           ├─ link_check HEAD (fallback GET, 10 s timeout) via Gateway            ✅
+           │          • Verifies apply_url for items decided 'notify'
+           │          • 404/410/failure → 'queue' + review reason 'link_broken'
+           │          • Cached in replay mode; skipped in mock mode
+           │
            ├─ act     Sandbox outbox actions (digest + .ics)                    ✅
            │          • Writes digest_<run>_<profile>.html/.txt + .ics to SANDBOX_INBOX
            │          • Sets matches.first_notified_at after digest write
@@ -100,7 +123,7 @@ runs.state:   running → done
                       → stopped   (kill_switch, kill_file, budget cap)
                       → failed    (unhandled exception)
 
-runs.stage:   plan → fetch → parse → upsert → prefilter → detail → extract → verify → match → rank → decide → act → done
+runs.stage:   plan → fetch → parse → upsert → prefilter → detail → extract → verify → match → rank → decide → link_check → act → done
 ```
 
 ---

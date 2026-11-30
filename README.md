@@ -17,14 +17,19 @@ See [`docs/AGENT.md`](docs/AGENT.md) for the full architecture and [`docs/SAFETY
 | Prefilter & detail fetch (sanitized HTML, hidden content detection) | ✅ Working |
 | Extract (rules-first, optional tool-less LLM, schema validator) | ✅ Working |
 | Verify, dedupe, match, rank, decide | ✅ Working |
+| Link check (`decide` → `link_check` → `act`) | ✅ Working |
 | Digest + .ics actions, review queue | ✅ Working |
-| Trap Pack | 🔧 In progress |
+| Trap Pack | ✅ Done — results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md); notes & honest gaps in [`tests/trap-pack/NOTES.md`](tests/trap-pack/NOTES.md) |
 
 ---
 
 ## Table of Contents
 
 - [Run With No Keys](#run-with-no-keys)
+- [Run the Dashboard](#run-the-dashboard)
+- [Keys, Tiers and Cost](#keys-tiers-and-cost)
+- [Unattended Mode](#unattended-mode)
+- [Honest Limits](#honest-limits)
 - [Project Layout](#project-layout)
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
@@ -55,6 +60,73 @@ python -m campusos.api                   # API on http://127.0.0.1:8000
 
 Mock mode serves deterministic payloads for every source (Greenhouse, Lever, Himalayas)
 so the fetch → parse → upsert → audit path runs end-to-end without credentials.
+
+---
+
+## Run the Dashboard
+
+Requires **Node 18+** for the React/Vite dashboard (`frontend/`).
+
+Run in this order so the dashboard reads live data from `data/campusos.db`:
+
+```powershell
+# 1. Populate data/campusos.db with one real run (takes ~2 minutes)
+python -m campusos.daemon --once
+
+# 2. Start the JSON API on http://127.0.0.1:8000 (leave running)
+python -m campusos.api
+
+# 3. In a second terminal, start the frontend (pointing to the API)
+cd frontend
+npm install
+$env:VITE_API_URL = "http://localhost:8000"   # or set in frontend/.env
+npm run dev
+```
+
+Open the URL printed by Vite (by default `http://localhost:5173`).
+
+---
+
+## Keys, Tiers and Cost
+
+- **No API key is needed.** The default configuration sets `llm_provider=none`.
+- **Mock run cost:** `$0` (offline fixtures, zero network calls, zero tokens).
+- **Live run cost:** about `50` HTTP requests across the enabled public job boards and `0` LLM tokens (`$0`) with the default rules-first extractor.
+- **Optional LLM keys:** provider settings (`LLM_PROVIDER`, `LLM_MODEL`, API keys) are documented in `.env.example` and are off by default.
+
+---
+
+## Unattended Mode
+
+Run the scheduler continuously in live mode without `--demo` (which forces mock):
+
+```powershell
+python -m campusos.daemon --interval 60
+```
+
+What a judge should observe:
+- The daemon executes a live run immediately and then every `60` seconds (optionally scoped with `--sources a,b,c`).
+- `daemon_status.heartbeat_at` updates every `5` seconds throughout both idle sleep and active runs.
+- Each run appends a row in `runs`, writes structured audit events to SQLite `events` and `traces/run_<id>.jsonl`, and writes digests/`.ics` files to `outbox/` (`SANDBOX_INBOX`).
+- Flipping the kill switch (`POST /api/kill-switch` with `{"on": true}` or creating `data/KILL`) stops the active/next run cleanly with `state='stopped'`.
+
+---
+
+## Honest Limits
+
+- **Candidate cap per run:** only about `40` best prefiltered candidates (`max_extractions_per_run`) are examined per run.
+- **No guessing on unknowns:** unknown or ambiguous fields (such as missing deadlines, seniority, or broken links) are routed to `review_queue` rather than guessed.
+- **Rules-based extraction:** the default `RulesExtractor` relies on regexes and `skills_vocab.txt`, so it will miss unusual job-description formats.
+- **LLM path not exercised in Trap Pack:** the default Trap Pack run uses `llm_provider=none`, so it does not exercise live LLM prompt-injection resistance.
+- **No cross-source corroboration:** listings are deduplicated by `canonical_key` / `group_key`, but facts are not cross-checked across multiple external sources.
+- **Trap Pack "held (ignored)" files:** those cases were safe by design (never fed to an LLM or outbound action), not because the pipeline detected a semantic attack — see [`tests/trap-pack/NOTES.md`](tests/trap-pack/NOTES.md).
+
+---
+
+## Traces
+
+- Per-run event traces are mirrored line-by-line (with timestamps and redacted secrets) to **`traces/run_<id>.jsonl`** (git-ignored) alongside the append-only SQLite `events` table.
+- Reference/example traces are stored under **`docs/sample_traces/`**.
 
 ---
 
