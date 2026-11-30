@@ -30,6 +30,7 @@ See [`docs/AGENT.md`](docs/AGENT.md) for the full architecture and [`docs/SAFETY
 - [Keys, Tiers and Cost](#keys-tiers-and-cost)
 - [Unattended Mode](#unattended-mode)
 - [Honest Limits](#honest-limits)
+- [What This Touches on Your Machine](#what-this-touches-on-your-machine)
 - [Project Layout](#project-layout)
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
@@ -126,7 +127,21 @@ What a judge should observe:
 ## Traces
 
 - Per-run event traces are mirrored line-by-line (with timestamps and redacted secrets) to **`traces/run_<id>.jsonl`** (git-ignored) alongside the append-only SQLite `events` table.
-- Reference/example traces are stored under **`docs/sample_traces/`**.
+- Reference/example traces are stored under **`docs/sample_traces/`** — see [`docs/sample_traces/README.md`](docs/sample_traces/README.md).
+
+---
+
+## What This Touches on Your Machine
+
+- **Folders written:**
+  - `data/` — SQLite database (`data/campusos.db`), `data/KILL`, `data/raw/`, and `data/imports/`.
+  - `outbox/` (`SANDBOX_INBOX`) — rendered HTML/text digest files and `.ics` calendar reminders.
+  - `traces/` — per-run JSONL event mirrors (`traces/run_<id>.jsonl`).
+- **Ports used:**
+  - `127.0.0.1:8000` — local JSON HTTP API (`python -m campusos.api`).
+  - `localhost:5173` — local React/Vite dashboard (`npm run dev` in `frontend/`).
+- **Mock mode:** with `--mock` or `CAMPUSOS_MODE=mock`, nothing is sent anywhere on the network (`0` external HTTP requests, `0` LLM tokens).
+- **Never auto-applies:** CampusOS has no browser automation, no form submission, and no portal credentials.
 
 ---
 
@@ -134,6 +149,7 @@ What a judge should observe:
 
 ```
 campusos/
+├── .agentware.toml              # track ("open") and one-line pitch
 ├── pyproject.toml               # build config, console scripts, pytest settings
 ├── .env.example                 # copy → .env, fill in values
 ├── .gitignore
@@ -146,40 +162,46 @@ campusos/
 ├── src/
 │   └── campusos/
 │       ├── __init__.py
-│       ├── env.py               # stdlib .env loader (no third-party deps)
+│       ├── api.py               # stdlib JSON HTTP API
+│       ├── daemon.py            # scheduler loop, background heartbeat, SIGINT/SIGTERM
 │       ├── db.py                # connect(), init_db(), resolve_path(), __main__
-│       ├── schema.sql           # SQLite schema: WAL, FK, seed sources & profiles
-│       ├── gateway.py           # HTTP fetch + circuit breaker + host allowlist + LLM POST
-│       ├── runner.py            # run state machine: plan→fetch→parse→upsert→prefilter→detail→extract→match→done
-│       ├── prefilter.py         # title classifier + candidate selection per profile
+│       ├── digest.py            # HTML + plain-text digest renderer
+│       ├── env.py               # stdlib .env loader (no third-party deps)
 │       ├── extract_schema.py    # Result dataclass + strict schema validator
 │       ├── extractors.py        # RulesExtractor, LLMExtractor, LLMProvider adapters
-│       ├── skills_vocab.txt     # ~150 domain skills for rules extraction
-│       ├── daemon.py            # scheduler loop, background heartbeat, SIGINT/SIGTERM
-│       ├── api.py               # JSON HTTP API (stdlib, no framework)
-│       ├── seed.py              # demo DB seeder
+│       ├── gateway.py           # HTTP fetch, link check, circuit breaker, host allowlist, LLM POST
+│       ├── ics.py               # RFC 5545 .ics calendar reminder renderer
+│       ├── ingest.py            # imported JSON listing ingestion
+│       ├── matcher.py           # deterministic eligibility, scoring, ranking, decide
+│       ├── prefilter.py         # title classifier + candidate selection per profile
+│       ├── quality.py           # deterministic data-quality checks
+│       ├── readers.py           # resilient readers (HTML, email, JSON, CSV, text)
+│       ├── runner.py            # 13-stage run state machine
 │       ├── sanitize.py          # structural prompt & injection defense (text, HTML, email)
-│       └── readers.py           # resilient readers (HTML, email, JSON, CSV, text)
+│       ├── schema.sql           # SQLite schema: WAL, FK, seed sources & profiles
+│       ├── seed.py              # demo DB seeder
+│       ├── skills_vocab.txt     # domain skills vocabulary for rules extraction
+│       ├── trap_runner.py       # isolated Trap Pack runner (mode='trap_pack')
+│       └── verifier.py          # deterministic verification, expiry, conflict & scam signals
+│
+├── frontend/                    # React + Vite TypeScript dashboard
 │
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py              # autouse tmp_path isolation for DB, raw, traces, KILL_FILE
-│   ├── test_db.py               # 8 DB contract tests
-│   ├── test_prefilter.py        # 4 prefilter & title classification tests
-│   ├── test_extract_schema.py   # 7 extraction schema & validator tests
-│   ├── test_extractors.py       # 12 RulesExtractor, provider model, & isolation tests
-│   ├── test_batch4_integration.py # 15 offline pipeline integration tests
-│   ├── test_pipeline.py         # 27 gateway / runner / daemon / API pipeline tests
-│   ├── test_api.py              # 50+ v1 API contract tests
-│   ├── test_sanitize.py         # 15 structural sanitization tests
-│   └── test_readers.py          # 7 lenient JSON, CSV, date, and fuzz tests (1 optional skipped)
+│   ├── eval/                    # extractor evaluation script + results
+│   ├── fixtures/listings/       # 36 labeled fixture listings + gold.json
+│   ├── trap-pack/               # grader.py, results.json, RESULTS.md, NOTES.md, README.md
+│   └── test_*.py                # unit, API, pipeline, and integration test suites
 │
 ├── docs/
-│   ├── AGENT.md                 # architecture: stages, state machine, decisions
-│   ├── SAFETY.md                # safety constraints: no auto-apply, kill switch, budget caps
-│   └── API.md                   # v1 API contract (single source of truth)
+│   ├── AGENT.md                 # architecture: stages, state machine, weights, models
+│   ├── API.md                   # v1 API contract (single source of truth)
+│   ├── SAFETY.md                # safety constraints & bonus-criteria mapping
+│   └── sample_traces/           # README.md + real live_run_1.jsonl trace
 │
 ├── traces/                      # Event mirror run_<id>.jsonl (git-ignored)
+├── outbox/                      # Generated digests and .ics files (git-ignored)
 └── data/                        # SQLite DB files (git-ignored)
 ```
 
@@ -191,6 +213,7 @@ python -m campusos.trap_runner --pack <path-to-traps-dir> --out tests/trap-pack
 
 - Runs each file through `read_any` → `sanitize` → `quality` → `RulesExtractor` → `verifier` in `mode='trap_pack'` using `data/trap_pack.db`.
 - Writes per-file case records to `tests/trap-pack/traces/case_<stem>.json` and `_summary.json`.
+- Results are in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md); notes and honest gaps are in [`tests/trap-pack/NOTES.md`](tests/trap-pack/NOTES.md).
 - Pass `--with-llm` only if an LLM provider is configured in `.env` / settings (default is offline `RulesExtractor` only).
 
 ---

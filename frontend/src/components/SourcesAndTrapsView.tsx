@@ -301,6 +301,9 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
             <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-muted)' }}>
               Adversarial &amp; malformed-input verification suite ({passedCount}/{trapResults.length} passed). Kept strictly isolated from the student Opportunities feed.
             </p>
+            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              6 files were safe by design (ignored), not detected. See NOTES.md
+            </p>
           </div>
           <button
             className="btn btn-primary"

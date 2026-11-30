@@ -7,7 +7,8 @@ CampusOS is an **autonomous opportunity-finding agent** entered in the **Open Tr
 **It never auto-applies.**
 
 - **Models used:** None by default (`llm_provider=none`; deterministic rules-based extraction via `RulesExtractor`). An optional tool-less LLM provider (`LLMExtractor` via `Gateway.post_json`) can be enabled in settings/env (`settings.llm_model`, no hard-coded default).
-- **AI tools used to build it:** Coding and agentic assistants (Claude, Gemini, Codex) were used for implementation, code review, and test authoring; all behavior is verified by deterministic `pytest` suites and the Trap Pack grader.
+- **AI tools used to build it:** Claude and Gemini coding/agentic assistants were used for implementation, code review, and test authoring; all behavior is verified by deterministic `pytest` suites and the Trap Pack grader.
+- **API & Dashboard:** Stdlib HTTP JSON API (`src/campusos/api.py`) and React/Vite TypeScript dashboard (`frontend/`).
 
 ---
 

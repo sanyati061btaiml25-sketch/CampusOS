@@ -111,10 +111,10 @@ When an enforced cap is hit the run ends with `state='stopped'`, `runs.used_requ
 
 | Data | Stored | Sent outbound |
 |---|---|---|
-| Listing title / URL | ✅ DB | 📋 digest (planned) |
-| Full page HTML | ❌ never | ❌ never |
+| Listing title / URL | ✅ DB | ✅ local digest + `.ics` written to `outbox/` |
+| Full page HTML | ❌ never (sanitised text capped at 20,000 chars in `listing_text`) | ❌ never |
 | User PII | ❌ only synthetic profiles | ❌ never |
-| LLM prompts | 📋 planned (≤ 500 char summary in events) | ❌ never |
+| LLM prompts | ✅ ≤ 200-char summary in `events` & `traces/` (secrets redacted) | ❌ none when `llm_provider=none`; if enabled, only sanitised text with no tools |
 
 ---
 
