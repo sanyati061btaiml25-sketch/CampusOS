@@ -187,3 +187,21 @@ def test_repo_data_and_traces_unchanged(repo_dirs_baseline):
     """Fail if any test wrote into the repository's real data/ or traces/ directories."""
     assert snapshot_dir(_REAL_REPO_ROOT / "data") == repo_dirs_baseline["data"]
     assert snapshot_dir(_REAL_REPO_ROOT / "traces") == repo_dirs_baseline["traces"]
+
+
+def test_rules_seniority_from_experience_when_title_unknown():
+    """When title gives 'unknown', infer seniority from min_experience_yrs."""
+    r_entry = RulesExtractor.extract("Requires 1 year of experience in SQL.", title="Software Engineer")
+    assert r_entry.seniority == "entry"
+    assert "seniority_rule" in r_entry.evidence
+
+    r_mid = RulesExtractor.extract("Requires 3 years of experience in Python.", title="Software Engineer")
+    assert r_mid.seniority == "mid"
+    assert "3 years" in r_mid.evidence["seniority_rule"]
+
+    r_senior = RulesExtractor.extract("Requires 7+ years of experience in Go.", title="Software Engineer")
+    assert r_senior.seniority == "senior"
+    assert "seniority_rule" in r_senior.evidence
+
+    r_unknown = RulesExtractor.extract("Great team culture and mentorship.", title="Software Engineer")
+    assert r_unknown.seniority == "unknown"

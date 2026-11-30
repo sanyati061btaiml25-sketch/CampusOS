@@ -139,6 +139,8 @@ def run_daemon(
     mode: str = "live",
     run_once: bool = False,
     demo: bool = False,
+    interval_s: int | None = None,
+    sources: list[str] | None = None,
     replay_run: int | None = None,
     replay_run_id: int | None = None,
 ) -> None:
@@ -211,12 +213,13 @@ def run_daemon(
 
             # ── Run ──────────────────────────────────────────────────────────────
             next_run_holder[0] = None
-            log.info("starting run  mode=%s", mode)
+            log.info("starting run  mode=%s  sources=%s", mode, sources if sources else "all")
             result = execute_run(
                 db_path=db_path,
                 trigger="scheduler",
                 mode=mode,
                 replay_run=effective_replay_run,
+                sources=sources,
             )
             log.info(
                 "run %d finished  state=%s  sources=%d  new=%d  changed=%d  errors=%d",
@@ -233,7 +236,12 @@ def run_daemon(
 
             # ── Sleep with heartbeat + run_requested polling ──────────────────────
             hb_conn = connect(db_path)
-            interval = 60 if demo else _get_interval(hb_conn)
+            if demo:
+                interval = 60
+            elif interval_s is not None and interval_s > 0:
+                interval = int(interval_s)
+            else:
+                interval = _get_interval(hb_conn)
             wake_at = time.monotonic() + interval
             next_iso = datetime.fromtimestamp(
                 time.time() + interval, tz=timezone.utc
@@ -251,6 +259,7 @@ def run_daemon(
                         trigger="manual",
                         mode=mode,
                         replay_run=effective_replay_run,
+                        sources=sources,
                     )
                     # Reset wake-at so we sleep the full interval again after the manual run
                     wake_at = time.monotonic() + interval
@@ -288,6 +297,8 @@ def main() -> None:
     parser.add_argument("--mock",       action="store_true", help="mock mode (no network calls)")
     parser.add_argument("--once",       action="store_true", help="run once then exit")
     parser.add_argument("--demo",       action="store_true", help="mock mode with 60-second interval")
+    parser.add_argument("--interval",   type=int, default=None, help="scheduler interval in seconds (live mode)")
+    parser.add_argument("--sources",    default=None,        help="comma-separated source names to run")
     parser.add_argument("--db",         default=None,        help="path to SQLite database")
     parser.add_argument("--replay",     type=int, default=None, help="run ID to replay payloads from (implies mode 'replay' and --once)")
     parser.add_argument("--replay-run", type=int, default=None, help="alias for --replay")
@@ -300,11 +311,17 @@ def main() -> None:
         mode = "replay"
         run_once = True
 
+    selected_sources: list[str] | None = None
+    if args.sources:
+        selected_sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+
     run_daemon(
         db_path=args.db,
         mode=mode,
         run_once=run_once,
         demo=args.demo,
+        interval_s=args.interval,
+        sources=selected_sources,
         replay_run=replay,
     )
 

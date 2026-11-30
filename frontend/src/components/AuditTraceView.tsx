@@ -12,6 +12,7 @@ interface Props {
   telemetry: RunTelemetry;
   events: AuditEvent[];
   onChangeRunMode: (mode: RunMode) => void;
+  onToggleKillSwitch?: (nextOn: boolean) => void;
   onExportTrace: () => void;
 }
 
@@ -33,6 +34,7 @@ export const AuditTraceView: React.FC<Props> = ({
   telemetry,
   events,
   onChangeRunMode,
+  onToggleKillSwitch,
   onExportTrace,
 }) => {
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -99,8 +101,18 @@ export const AuditTraceView: React.FC<Props> = ({
         <div className="facts-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', marginBottom: 16 }}>
           <div className="fact-box">
             <div className="fact-label">Kill Switch (DB + File Flag)</div>
-            <div className="fact-val" style={{ color: telemetry.killSwitchDbFlag ? '#b91c1c' : '#047857' }}>
-              {telemetry.killSwitchDbFlag || telemetry.killSwitchFileFlag ? 'ENGAGED (HALTED)' : 'CLEAR (ARMED)'}
+            <div className="fact-val" style={{ color: telemetry.killSwitchDbFlag ? '#b91c1c' : '#047857', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span>{telemetry.killSwitchDbFlag || telemetry.killSwitchFileFlag ? 'ENGAGED (HALTED)' : 'CLEAR (ARMED)'}</span>
+              {onToggleKillSwitch && (
+                <button
+                  type="button"
+                  className={telemetry.killSwitchDbFlag || telemetry.killSwitchFileFlag ? 'btn btn-secondary' : 'btn btn-danger'}
+                  style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+                  onClick={() => onToggleKillSwitch(!(telemetry.killSwitchDbFlag || telemetry.killSwitchFileFlag))}
+                >
+                  {telemetry.killSwitchDbFlag || telemetry.killSwitchFileFlag ? 'Flip OFF' : 'Flip ON'}
+                </button>
+              )}
             </div>
           </div>
           <div className="fact-box">

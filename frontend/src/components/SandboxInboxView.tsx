@@ -8,7 +8,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
-import { Opportunity, SandboxDigestMessage } from '../types';
+import { CoverageFunnelData, Opportunity, ReviewQueueEntry, SandboxDigestMessage } from '../types';
 import { safeHttpUrl } from '../services/api';
 import { CompanyMark } from './CompanyMark';
 import { downloadIcsFile } from '../utils/ics';
@@ -16,6 +16,7 @@ import { downloadIcsFile } from '../utils/ics';
 interface Props {
   digests: SandboxDigestMessage[];
   reviewQueue: Opportunity[];
+  reviewQueueEntries?: ReviewQueueEntry[];
   eligibleOpportunities: Opportunity[];
   onApproveReviewItem: (id: string) => void;
   onDismissReviewItem: (id: string) => void;
@@ -25,11 +26,14 @@ interface Props {
 export const SandboxInboxView: React.FC<Props> = ({
   digests,
   reviewQueue,
+  reviewQueueEntries,
   eligibleOpportunities,
   onApproveReviewItem,
   onDismissReviewItem,
   onInspectOpportunity,
 }) => {
+  const useBackendQueue = reviewQueueEntries !== undefined;
+  const queueCount = useBackendQueue ? reviewQueueEntries.length : reviewQueue.length;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {/* Action Outputs Header */}
@@ -56,15 +60,74 @@ export const SandboxInboxView: React.FC<Props> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
           <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
             <AlertTriangle size={16} color="#b45309" />
-            Review Queue ({reviewQueue.length} item{reviewQueue.length === 1 ? '' : 's'})
+            Review Queue ({queueCount} item{queueCount === 1 ? '' : 's'})
           </h3>
           <span className="pill pill-amber">Uncertain fields never guessed</span>
         </div>
 
-        {reviewQueue.length === 0 ? (
+        {queueCount === 0 ? (
           <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-muted)' }}>
             Review queue is empty. All uncertain or conflicting items have been resolved.
           </p>
+        ) : useBackendQueue ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {reviewQueueEntries.map((item) => (
+              <div
+                key={item.id}
+                style={{
+                  border: '1px solid var(--border-hairline)',
+                  borderRadius: 'var(--radius-md)',
+                  padding: 16,
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 14,
+                  background: 'rgba(245, 158, 11, 0.08)',
+                }}
+              >
+                <div style={{ display: 'flex', gap: 14, flex: 1, minWidth: 260 }}>
+                  <CompanyMark company={item.company} size={44} />
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 15 }}>{item.title}</div>
+                    <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 2 }}>
+                      {item.company} · Source: {item.sourceName}
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: 13, color: 'var(--status-amber-fg)' }}>
+                      <strong>Reason parked:</strong> {item.reason}
+                      {item.detail ? ` — ${item.detail}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {item.opportunityId && (
+                    <button
+                      className="btn btn-secondary"
+                      style={{ height: 34 }}
+                      onClick={() => onInspectOpportunity(item.opportunityId)}
+                    >
+                      Inspect
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-primary"
+                    style={{ height: 34 }}
+                    onClick={() => onApproveReviewItem(item.id)}
+                  >
+                    <CheckCircle2 size={14} /> Verify &amp; Approve
+                  </button>
+                  <button
+                    className="btn btn-ghost"
+                    style={{ height: 34, color: '#b91c1c' }}
+                    onClick={() => onDismissReviewItem(item.id)}
+                  >
+                    <Trash2 size={14} /> Dismiss
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {reviewQueue.map((opp) => (
@@ -164,10 +227,28 @@ export const SandboxInboxView: React.FC<Props> = ({
                     <span className="mono">{msg.runId}</span>
                   </div>
                 </div>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  {msg.sentAt}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  {msg.fileUrl && (
+                    <a
+                      href={msg.fileUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-secondary"
+                      style={{ height: 30, fontSize: 12.5, textDecoration: 'none' }}
+                    >
+                      Open Digest File <ExternalLink size={12} />
+                    </a>
+                  )}
+                  <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    {msg.sentAt}
+                  </span>
+                </div>
               </div>
+              {msg.payloadRef && (
+                <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: msg.highlights.length > 0 ? 10 : 0 }}>
+                  File: {msg.payloadRef}
+                </div>
+              )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {msg.highlights.map((h, i) => {

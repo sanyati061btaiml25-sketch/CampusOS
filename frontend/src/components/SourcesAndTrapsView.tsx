@@ -7,13 +7,14 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { SourceFeed, TrapPackResult } from '../types';
+import { CoverageFunnelData, SourceFeed, TrapPackResult } from '../types';
 import { safeHttpUrl } from '../services/api';
 
 interface Props {
   sources: SourceFeed[];
   trapResults: TrapPackResult[];
   trapPackNotRunYet?: boolean;
+  coverage?: CoverageFunnelData | null;
   isRunning: boolean;
   isKilled: boolean;
   onToggleSource: (id: string) => void;
@@ -32,6 +33,7 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
   sources,
   trapResults,
   trapPackNotRunYet = false,
+  coverage = null,
   isRunning,
   isKilled,
   onToggleSource,
@@ -75,6 +77,53 @@ export const SourcesAndTrapsView: React.FC<Props> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      {coverage && (
+        <div className="panel">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
+                Pipeline Coverage Funnel
+              </h2>
+              <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-muted)' }}>
+                {coverage.listingsFound.toLocaleString()} fetched → {coverage.afterPrefilter.toLocaleString()} prefiltered/extracted → {coverage.afterEligibility.toLocaleString()} eligible → {coverage.notifyCount.toLocaleString()} notified
+              </p>
+            </div>
+            <span className="pill pill-indigo">
+              {coverage.reviewCount} in review
+            </span>
+          </div>
+
+          <div className="facts-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))' }}>
+            <div className="fact-box">
+              <div className="fact-label">Fetched</div>
+              <div className="fact-val mono">{coverage.listingsFound.toLocaleString()}</div>
+            </div>
+            <div className="fact-box">
+              <div className="fact-label">Deduped</div>
+              <div className="fact-val mono">{coverage.afterDedup.toLocaleString()}</div>
+            </div>
+            <div className="fact-box">
+              <div className="fact-label">Extracted</div>
+              <div className="fact-val mono">{coverage.afterExtract.toLocaleString()}</div>
+            </div>
+            <div className="fact-box">
+              <div className="fact-label">Eligible</div>
+              <div className="fact-val mono">{coverage.afterEligibility.toLocaleString()}</div>
+            </div>
+            <div className="fact-box">
+              <div className="fact-label">Notified</div>
+              <div className="fact-val mono">{coverage.notifyCount.toLocaleString()}</div>
+            </div>
+          </div>
+
+          {coverage.notCoveredNote && (
+            <p style={{ margin: '10px 0 0', fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Scope note: {coverage.notCoveredNote}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Allowlisted Sources + Content Hashing + Circuit Breakers */}
       <div className="panel">
         <div

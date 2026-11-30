@@ -138,6 +138,9 @@ export interface SandboxDigestMessage {
   newCount: number;
   urgentCount: number;
   reviewCount: number;
+  actionId?: number | string;
+  fileUrl?: string;
+  payloadRef?: string;
   highlights: Array<{
     title: string;
     company: string;
@@ -145,6 +148,32 @@ export interface SandboxDigestMessage {
     deadline: string | null;
     url: string;
   }>;
+}
+
+export interface ReviewQueueEntry {
+  id: string;
+  opportunityId: string;
+  title: string;
+  company: string;
+  sourceName: string;
+  reason: string;
+  detail: string | null;
+  applyUrl: string;
+  createdAt: string;
+}
+
+export interface CoverageFunnelData {
+  runId?: number;
+  listingsFound: number;
+  afterDedup: number;
+  afterPrefilter: number;
+  afterExtract: number;
+  afterSeniority: number;
+  afterEligibility: number;
+  notifyCount: number;
+  reviewCount: number;
+  byRegion?: Record<string, number>;
+  notCoveredNote?: string;
 }
 
 export interface TrapPackResult {

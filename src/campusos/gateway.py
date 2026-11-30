@@ -585,6 +585,105 @@ class Gateway:
             data=payload,
         )
 
+    def check_link(self, url: str, timeout: int = 10) -> FetchResult:
+        """Verify an apply_url via HEAD (falling back to GET), respecting kill switch and budgets."""
+        if _kill_switch_active(self._conn):
+            return FetchResult(status="kill_switch")
+
+        if self._mode == "mock":
+            return FetchResult(status="ok", http_status=200, duration_ms=0)
+
+        if self._mode == "replay":
+            if self._replay_run is not None:
+                cache_path = self._raw_root / f"run_{self._replay_run}" / "link_checks.json"
+                if cache_path.exists():
+                    try:
+                        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                        if url in cached:
+                            entry = cached[url]
+                            return FetchResult(
+                                status=str(entry.get("status", "ok")),
+                                http_status=entry.get("http_status"),
+                                error_detail=entry.get("error_detail"),
+                            )
+                    except Exception:
+                        pass
+            return FetchResult(status="ok", http_status=200, duration_ms=0)
+
+        if not self._budget.time_ok():
+            return FetchResult(status="budget_exceeded", error_detail="budget_time")
+        if not self._budget.request_ok():
+            return FetchResult(status="budget_exceeded", error_detail="budget_requests")
+
+        self._budget.tick("request")
+        self._rec_outbound("fetch", url, "link_check")
+
+        t0 = time.monotonic()
+        res: FetchResult
+        for method in ("HEAD", "GET"):
+            req = urllib.request.Request(url, method=method, headers={"User-Agent": _UA})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    status_code = resp.status
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                if 200 <= status_code < 400:
+                    res = FetchResult(status="ok", http_status=status_code, duration_ms=duration_ms)
+                else:
+                    res = FetchResult(
+                        status="error",
+                        http_status=status_code,
+                        duration_ms=duration_ms,
+                        error_detail=f"HTTP {status_code}",
+                    )
+                break
+            except urllib.error.HTTPError as exc:
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                if method == "HEAD" and exc.code in (405, 501):
+                    continue
+                res = FetchResult(
+                    status="error",
+                    http_status=exc.code,
+                    duration_ms=duration_ms,
+                    error_detail=f"HTTP {exc.code}",
+                )
+                break
+            except TimeoutError:
+                res = FetchResult(
+                    status="timeout",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    error_detail="link check timed out",
+                )
+                break
+            except OSError as exc:
+                if method == "HEAD":
+                    continue
+                res = FetchResult(
+                    status="error",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    error_detail=str(exc),
+                )
+                break
+        else:
+            res = FetchResult(status="error", error_detail="link check failed")
+
+        if self._run_id is not None:
+            try:
+                cache_dir = self._raw_root / f"run_{self._run_id}"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_path = cache_dir / "link_checks.json"
+                data: dict[str, Any] = {}
+                if cache_path.exists():
+                    data = json.loads(cache_path.read_text(encoding="utf-8"))
+                data[url] = {
+                    "status": res.status,
+                    "http_status": res.http_status,
+                    "error_detail": res.error_detail,
+                }
+                cache_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return res
+
     @staticmethod
     def _count_items(payload: Any) -> list:
         if isinstance(payload, list):
