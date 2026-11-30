@@ -167,11 +167,11 @@ export const ProfileView: React.FC<Props> = ({
             <UserCheck size={18} /> Candidate Eligibility Profile {draft.name ? `(${draft.name})` : ''}
           </h2>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--text-secondary)' }}>
-            Saving updates the backend profile and search intent for matching and scoring.
+            Saving updates the backend profile and search intent. Matching updates on the next run.
           </p>
         </div>
         <button type="submit" className="btn btn-primary" disabled={saving || (!isDemoMode && !isLoaded)}>
-          {saving ? 'Saving...' : 'Save & Re-Score Opportunities'}
+          {saving ? 'Saving...' : 'Save Profile'}
         </button>
       </div>
 
@@ -197,7 +197,7 @@ export const ProfileView: React.FC<Props> = ({
           }}
         >
           <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
-            <CheckCircle2 size={16} /> Saved
+            <CheckCircle2 size={16} /> Saved. Matching updates on the next run.
           </span>
         </div>
       )}
